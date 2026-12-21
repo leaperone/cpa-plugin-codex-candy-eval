@@ -45,13 +45,14 @@ func TestFingerprintRunAndPersistence(t *testing.T) {
 		}
 		return strings.Repeat("10,340,", 160), 200
 	})
-	records.Candies.add("a", candyRecord{record: record{Model: "preserved"}})
-	records.Pelicans.add("a", pelicanRecord{record: record{Model: "preserved"}})
+	now := nowFunc()
+	records.Candies.add("a", candyRecord{record: record{Time: now, Model: "preserved"}})
+	records.Pelicans.add("a", pelicanRecord{record: record{Time: now, Model: "preserved"}})
 	response := fingerprintRunResponse([]byte(`{"all":true,"model":"test-model","concurrency":1}`))
 	if response.StatusCode != 200 {
 		t.Fatalf("run: %s", response.Body)
 	}
-	tasks.Wait()
+	waitActiveRuns()
 	r := records.Fingerprints["a"][0]
 	if calls.Load() != 5 || r.Status != "partial" || r.ModelMatch == nil || *r.ModelMatch || r.Attribution.Decision != "partial" || r.Attribution.Prediction == "" || r.Attribution.Used != 2 || len(r.Samples) != 3 ||
 		r.Samples[0].Attempts != modelAttempts || r.Samples[0].Error != "有效数字不足" || r.Samples[0].Text != "无法回答" ||
@@ -87,18 +88,20 @@ func TestFingerprintRunAndPersistence(t *testing.T) {
 }
 
 func TestFingerprintModelMatch(t *testing.T) {
+	setupTest(t)
+	now := nowFunc()
 	s := emptyState()
 	for _, tc := range []struct{ model, prediction string }{
 		{"vendor/DeepSeek-Flash", "deepseek-v4.1-flash-1214"},
 		{"deepseek-flash", "deepseek-v4.1-flash-1017"},
 		{"openai/GPT-6.1-sol", "gpt-6-astra"},
 	} {
-		r := fingerprintRecord{record: record{Model: tc.model}, Attribution: &fingerprint.Attribution{Prediction: tc.prediction}}
+		r := fingerprintRecord{record: record{Time: now, Model: tc.model}, Attribution: &fingerprint.Attribution{Prediction: tc.prediction}}
 		r.compareModel(deepseekFlash)
 		s.Fingerprints.add("a", r)
 	}
 	// A record written before the verdict was saved uses the previous alias.
-	s.Fingerprints.add("a", fingerprintRecord{record: record{Model: "deepseek-flash"}, Attribution: &fingerprint.Attribution{Prediction: "deepseek-v4.1-flash-1017"}})
+	s.Fingerprints.add("a", fingerprintRecord{record: record{Time: now, Model: "deepseek-flash"}, Attribution: &fingerprint.Attribution{Prediction: "deepseek-v4.1-flash-1017"}})
 	data, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +130,7 @@ func TestFingerprintLimitsAndHardFailure(t *testing.T) {
 			var calls atomic.Int32
 			fingerprintTestHost(t, func() (string, int) { calls.Add(1); return "拒答", tc.status })
 			fingerprintRunResponse([]byte(`{"all":true,"model":"test-model"}`))
-			tasks.Wait()
+			waitActiveRuns()
 			if r := records.Fingerprints["a"][0]; calls.Load() != tc.calls || r.Status != "failed" || !strings.Contains(r.Error, tc.reason) {
 				t.Fatalf("calls=%d result=%+v", calls.Load(), r)
 			}
@@ -153,9 +156,9 @@ func TestFingerprintCancellationAndBusy(t *testing.T) {
 	}
 	cancelResponse([]byte(`{"credential_ids":["a"]}`))
 	close(release)
-	tasks.Wait()
-	if calls.Load() != 1 || records.Fingerprints["a"][0].Status != "cancelled" || len(running) != 0 || records.Fingerprints["a"][0].InputTokens != 12 || records.Fingerprints["a"][0].OutputTokens != 3 || records.Fingerprints["a"][0].ReasoningTokens != 1 {
-		t.Fatal("cancellation failed")
+	waitActiveRuns()
+	if r := records.Fingerprints["a"][0]; calls.Load() != 1 || r.Status != "cancelled" || r.Error != "" || r.Attribution != nil || len(running) != 0 {
+		t.Fatalf("cancellation failed: calls=%d result=%+v", calls.Load(), r)
 	}
 }
 
@@ -165,8 +168,8 @@ func TestFingerprintStopDuringLastRequest(t *testing.T) {
 		status             int
 		answered           int64
 	}{
-		{"completed", strings.Repeat("42,", 320), "completed", 200, 3},
-		{"invalid_answer", "拒答", "cancelled", 200, 3},
+		{"cancelled_stream", strings.Repeat("10,340,", 160), "cancelled", 200, 2},
+		{"invalid_answer", "拒答", "cancelled", 200, 2},
 		{"terminal_error", "", "partial", 401, 2},
 		{"interrupted_retry", "", "cancelled", 503, 2},
 	} {
@@ -178,10 +181,10 @@ func TestFingerprintStopDuringLastRequest(t *testing.T) {
 					cancelResponse([]byte(`{"credential_ids":["a"]}`))
 					return tc.answer, tc.status
 				}
-				return strings.Repeat("42,", 320), 200
+				return strings.Repeat("10,340,", 160), 200
 			})
 			fingerprintRunResponse([]byte(`{"all":true,"model":"test-model","concurrency":1}`))
-			tasks.Wait()
+			waitActiveRuns()
 			r := records.Fingerprints["a"][0]
 			if calls.Load() != fingerprint.ChallengeCount || r.Status != tc.want || len(r.Samples) != fingerprint.ChallengeCount || r.InputTokens != tc.answered*12 || r.OutputTokens != tc.answered*3 || r.ReasoningTokens != tc.answered {
 				t.Fatalf("calls=%d result=%+v", calls.Load(), r)
@@ -232,22 +235,80 @@ func TestFingerprintConcurrency(t *testing.T) {
 				case <-started:
 				case <-time.After(time.Second):
 					close(release)
-					tasks.Wait()
+					waitActiveRuns()
 					t.Fatal("configured challenges did not start concurrently")
 				}
 			}
 			select {
 			case <-started:
 				close(release)
-				tasks.Wait()
+				waitActiveRuns()
 				t.Fatal("per-credential concurrency exceeded")
 			case <-time.After(20 * time.Millisecond):
 			}
 			close(release)
-			tasks.Wait()
+			waitActiveRuns()
 			r := records.Fingerprints["a"][0]
 			if peak.Load() != int32(want) || r.Concurrency != want || r.Status != "completed" || len(r.Samples) != 3 {
 				t.Fatalf("peak=%d result=%+v", peak.Load(), r)
+			}
+		})
+	}
+}
+
+func TestFingerprintNotModelMatchNil(t *testing.T) {
+	setupTest(t)
+	// Direct compareModel on a not_model attribution leaves ModelMatch nil.
+	r := fingerprintRecord{
+		record:      record{Model: "gpt-6.3-astra"},
+		Attribution: &fingerprint.Attribution{Decision: "not_model", Prediction: "", Used: fingerprint.ChallengeCount},
+	}
+	r.compareModel(deepseekFlash)
+	if r.ModelMatch != nil {
+		t.Fatalf("expected ModelMatch nil for not_model, got %v", *r.ModelMatch)
+	}
+
+	// End-to-end fingerprint run returning a monotonic sequence (not model-like) leaves ModelMatch nil.
+	var seq []string
+	for i := 1; i <= 320; i++ {
+		seq = append(seq, fmt.Sprint(i))
+	}
+	monotonic := strings.Join(seq, ",")
+	fingerprintTestHost(t, func() (string, int) { return monotonic, 200 })
+	if resp := fingerprintRunResponse([]byte(`{"all":true,"model":"gpt-6.3-astra","concurrency":1}`)); resp.StatusCode != 200 {
+		t.Fatalf("run: %s", resp.Body)
+	}
+	waitActiveRuns()
+	got := records.Fingerprints["a"][0]
+	if got.Status != "completed" || got.Attribution == nil || got.Attribution.Decision != "not_model" || got.ModelMatch != nil {
+		t.Fatalf("not_model run = %+v, attr = %+v", got, got.Attribution)
+	}
+}
+
+func TestFingerprintCancelledSkipsAnalyze(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer string
+	}{
+		{"zero_valid_samples", "无法回答"},
+		{"one_valid_sample", strings.Repeat("10,340,", 160)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTest(t)
+			var calls atomic.Int32
+			fingerprintTestHost(t, func() (string, int) {
+				if calls.Add(1) == 1 {
+					cancelResponse([]byte(`{"credential_ids":["a"]}`))
+				}
+				return tc.answer, 200
+			})
+			if resp := fingerprintRunResponse([]byte(`{"all":true,"model":"test-model","concurrency":1}`)); resp.StatusCode != 200 {
+				t.Fatalf("run: %s", resp.Body)
+			}
+			waitActiveRuns()
+			got := records.Fingerprints["a"][0]
+			if got.Status != "cancelled" || got.Error != "" || got.Attribution != nil {
+				t.Fatalf("cancelled run must skip Analyze and carry no error: %+v", got)
 			}
 		})
 	}

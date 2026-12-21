@@ -28,6 +28,9 @@ func siwcRunResponse(body []byte) managementResponse {
 	if !validModelName(req.Model, false) {
 		return jsonError(http.StatusBadRequest, "请选择模型")
 	}
+	if msg := validateRunRequest(&req); msg != "" {
+		return jsonError(http.StatusBadRequest, msg)
+	}
 	auths, err := selectedCredentials(req.CredentialIDs, req.All)
 	if err != nil {
 		return jsonError(http.StatusBadGateway, err.Error())
@@ -43,15 +46,18 @@ func siwcRunResponse(body []byte) managementResponse {
 			return
 		}
 		mu.Lock()
-		defer mu.Unlock()
 		records.SIWC.add(auth.ID, r)
 		p.Done++
-		_ = saveStateLocked()
+		snap, err := snapshotStateLocked()
+		mu.Unlock()
+		if err == nil {
+			_ = persistState(snap)
+		}
 	})
 }
 
 func evaluateSIWC(ctx context.Context, auth credential, model string) siwcRecord {
-	started := time.Now()
+	started := nowFunc()
 	r := siwcRecord{record: newRecord(model, started)}
 	// Check persisted credentials immediately before selecting the upstream route.
 	metadata, err := readCodexMetadata(auth)
@@ -79,7 +85,7 @@ func evaluateSIWC(ctx context.Context, auth credential, model string) siwcRecord
 		"Content-Type": {"application/json"}, "Accept": {"text/event-stream"},
 		"User-Agent": {"cpa-siwc-check/" + pluginVersion},
 	})
-	r.DurationMS = time.Since(started).Milliseconds()
+	r.DurationMS = max(0, nowFunc().Sub(started).Milliseconds())
 	r.usage = out.tokenUsage()
 	if err == nil && out.completed() {
 		r.Status = "available"

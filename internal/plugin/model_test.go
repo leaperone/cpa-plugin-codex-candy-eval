@@ -250,3 +250,68 @@ func TestExecuteModel(t *testing.T) {
 		}
 	}
 }
+
+func TestSSEStitchingSplitBeforeColon(t *testing.T) {
+	setupTest(t)
+	chunks := []string{
+		`data: {"type"`,
+		`:"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"https`,
+		`://example.com data`,
+		`:ok 21"}]}}`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":2}}}`,
+	}
+	closed := 0
+	hostCall = func(method string, _ any) (json.RawMessage, error) {
+		switch method {
+		case "host.model.execute_stream":
+			return json.RawMessage(`{"stream_id":"s-colon"}`), nil
+		case "host.model.stream_close":
+			closed++
+			return json.RawMessage(`{}`), nil
+		case "host.model.stream_read":
+			if len(chunks) == 0 {
+				return json.Marshal(map[string]any{"done": true})
+			}
+			chunk := chunks[0]
+			chunks = chunks[1:]
+			return json.Marshal(map[string]any{"payload": []byte(chunk)})
+		}
+		return nil, fmt.Errorf("unexpected %s", method)
+	}
+	out, err := executeModel(context.Background(), credential{ID: "a", Provider: "codex"}, "m", map[string]string{"input": "q"}, nil)
+	if err != nil || out.Answer != "https://example.com data:ok 21" || closed != 1 {
+		t.Fatalf("answer=%q err=%v closed=%d", out.Answer, err, closed)
+	}
+}
+
+func TestReadResponseStreamChecksContextEveryIteration(t *testing.T) {
+	setupTest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var reads, closes atomic.Int32
+	hostCall = func(method string, _ any) (json.RawMessage, error) {
+		switch method {
+		case "host.model.execute_stream":
+			return json.RawMessage(`{"stream_id":"s-ctx"}`), nil
+		case "host.model.stream_close":
+			closes.Add(1)
+			// Simulate a close error so stream_read is not externally aborted.
+			return nil, errors.New("close failed")
+		case "host.model.stream_read":
+			n := reads.Add(1)
+			if n == 1 {
+				cancel()
+				return json.Marshal(map[string]any{"payload": []byte("data: {\"type\":\"response.created\"}\n"), "done": false})
+			}
+			t.Error("stream_read called after context cancellation")
+			return json.Marshal(map[string]any{"done": true})
+		}
+		return nil, fmt.Errorf("unexpected %s", method)
+	}
+	_, err := executeResponse(ctx, credential{ID: "a", Provider: "codex"}, "m", map[string]string{"input": "q"}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if reads.Load() != 1 || closes.Load() != 1 {
+		t.Fatalf("reads=%d closes=%d, want 1 and 1", reads.Load(), closes.Load())
+	}
+}

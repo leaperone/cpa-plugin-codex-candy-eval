@@ -185,13 +185,14 @@ function hideNotice(id) {
   if (notice) { clearTimeout(notice.timer); notice.timer = 0; }
   $(id).hidden = true;
 }
-function setNotice(id, message, tone = "error") {
+function setNotice(id, message, tone = "error", { sticky = false } = {}) {
   message = String(message || "");
   const previous = notices.get(id);
   // Polling must not reopen a dismissed or expired copy of the same error.
-  if (previous?.message === message && previous?.tone === tone) return;
+  if (!sticky && previous?.message === message && previous?.tone === tone) return;
+  if (sticky && previous?.message === message && previous?.tone === tone && !$(id).hidden) return;
   hideNotice(id);
-  const notice = { message, tone, timer: 0 };
+  const notice = { message, tone, timer: 0, sticky };
   notices.set(id, notice);
   const node = $(id);
   node.querySelector(".notice-message").textContent = message;
@@ -200,7 +201,7 @@ function setNotice(id, message, tone = "error") {
   node.dataset.tone = tone;
   node.setAttribute("role", tone === "error" ? "alert" : "status");
   node.hidden = false;
-  notice.timer = setTimeout(() => hideNotice(id), 8000);
+  if (!sticky) notice.timer = setTimeout(() => hideNotice(id), 8000);
 }
 
 // The page tooltip: [data-tip] shows its text, or the aria-label when empty; candy marks show their record.

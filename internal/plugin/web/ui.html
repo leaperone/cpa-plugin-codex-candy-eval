@@ -30,6 +30,7 @@
           <button id="tab-fingerprint" class="tab" role="tab" aria-selected="false" aria-controls="fingerprint-panel" tabindex="-1" type="button">指纹检测</button>
           <button id="tab-pelican" class="tab" role="tab" aria-selected="false" aria-controls="pelican-panel" tabindex="-1" type="button">画鹈鹕</button>
           <button id="tab-siwc" class="tab" role="tab" aria-selected="false" aria-controls="siwc-panel" tabindex="-1" type="button">SIWC 检测</button>
+          <button id="tab-schedule" class="tab" role="tab" aria-selected="false" aria-controls="schedule-panel" tabindex="-1" type="button">定时巡检</button>
         </div>
         <div class="page-actions">
           <button id="clear-all" type="button" aria-label="清空全部测试记录" data-tip disabled><i data-icon="trash-2"></i></button>
@@ -116,6 +117,49 @@
         <div class="legend"><span>每个凭证 1 次简短请求，插件不重试。</span></div>
         <section id="siwc-credentials" class="card"></section>
       </section>
+      <section id="schedule-panel" role="tabpanel" aria-labelledby="tab-schedule" hidden>
+        <section class="card schedule-card">
+          <div class="section-head">
+            <h2>定时巡检</h2>
+            <button id="schedule-run-now" class="btn" type="button" disabled>立即巡检</button>
+          </div>
+          <form id="schedule-form" class="schedule-form">
+            <div class="schedule-row">
+              <label class="switch"><input id="schedule-enabled" type="checkbox" role="switch"><span>启用定时巡检</span></label>
+              <label class="field schedule-times-field"><span class="field-label">时间（北京时间）</span><input id="schedule-times" class="mono" type="text" placeholder="10:00, 18:00" required></label>
+              <span id="schedule-next-run" class="schedule-next-run meta">下次巡检：—</span>
+            </div>
+            <div class="schedule-row">
+              <label class="field schedule-model-field"><span class="field-label">模型</span><input id="schedule-model" class="mono" type="text" list="schedule-model-list" required><datalist id="schedule-model-list"></datalist></label>
+              <label class="field schedule-effort-field"><span class="field-label">推理强度</span><span class="native-select"><select id="schedule-effort"></select></span></label>
+              <fieldset class="schedule-tests">
+                <legend class="field-label">测试</legend>
+                <label class="schedule-check"><input id="schedule-test-candy" type="checkbox" value="candy"><span>糖果题</span></label>
+                <label class="schedule-check"><input id="schedule-test-fingerprint" type="checkbox" value="fingerprint"><span>指纹检测</span></label>
+                <label class="schedule-check"><input id="schedule-test-pelican" type="checkbox" value="pelican"><span>画鹈鹕</span></label>
+              </fieldset>
+              <label class="field schedule-variant-field"><span class="field-label">鹈鹕版本</span><span class="native-select"><select id="schedule-pelican-variant"></select></span></label>
+            </div>
+            <div class="schedule-row">
+              <label class="switch"><input id="schedule-auto-priority" type="checkbox" role="switch"><span>自动调整优先级</span></label>
+              <label class="field schedule-prio-field"><span class="field-label">健康</span><input id="schedule-prio-healthy" class="mono" type="number" min="0" max="1000" step="1" required></label>
+              <label class="field schedule-prio-field"><span class="field-label">未判定</span><input id="schedule-prio-unknown" class="mono" type="number" min="0" max="1000" step="1" required></label>
+              <label class="field schedule-prio-field"><span class="field-label">降智</span><input id="schedule-prio-degraded" class="mono" type="number" min="0" max="1000" step="1" required></label>
+              <button id="schedule-save" class="btn" type="submit" disabled>保存设置</button>
+            </div>
+            <p id="schedule-missing-key" class="schedule-warning" hidden>未配置管理密钥：在 config.yaml 的插件配置中填写 management-key 后才能自动调整优先级。</p>
+            <p id="schedule-config-error" class="schedule-error" hidden></p>
+          </form>
+        </section>
+        <section class="card schedule-card">
+          <div class="section-head"><h2>凭证状态</h2></div>
+          <div id="schedule-tiers"><div class="empty">正在加载…</div></div>
+        </section>
+        <section class="card schedule-card">
+          <div class="section-head"><h2>巡检记录（保留 15 天）</h2></div>
+          <div id="schedule-rounds"><div class="empty">正在加载…</div></div>
+        </section>
+      </section>
     </div>
 
     <dialog id="confirm-clear" class="confirm">
@@ -158,6 +202,7 @@
   <script>/*SIWC_SCRIPT*/</script>
   <script>/*FINGERPRINT_SCRIPT*/</script>
   <script>/*PELICAN_SCRIPT*/</script>
+  <script>/*SCHEDULE_SCRIPT*/</script>
   <script>/*APP_SCRIPT*/</script>
 </body>
 </html>

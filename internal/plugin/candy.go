@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const candyMaxRuns = 10
@@ -43,6 +42,12 @@ func candyRunResponse(body []byte) managementResponse {
 	if !validModelName(req.Model, true) {
 		return jsonError(http.StatusBadRequest, "请选择模型")
 	}
+	if !validEffort(req.Effort, true) {
+		return jsonError(http.StatusBadRequest, "无效的推理强度")
+	}
+	if msg := validateRunRequest(&req.runRequest); msg != "" {
+		return jsonError(http.StatusBadRequest, msg)
+	}
 	req.Runs = min(max(req.Runs, 1), candyMaxRuns)
 	return startRuns("candy", req.runRequest, req.Runs,
 		func(id string) {
@@ -58,18 +63,21 @@ func candyRunResponse(body []byte) managementResponse {
 				mu.Lock()
 				records.Candies.add(auth.ID, r)
 				p.Done++
-				_ = saveStateLocked()
+				snap, err := snapshotStateLocked()
 				mu.Unlock()
+				if err == nil {
+					_ = persistState(snap)
+				}
 			}
 		})
 }
 
 // evaluateCandy grades one answer. A wrong answer is a result, so only failed requests are retried.
 func evaluateCandy(ctx context.Context, auth credential, model, effort string) candyRecord {
-	started := time.Now()
+	started := nowFunc()
 	r := candyRecord{record: newRecord(model, started), Effort: effort}
 	out, attempts, err := askCodex(ctx, auth, model, effort, "", candyPrompt, answerTimeout, nil)
-	r.DurationMS, r.Attempts, r.usage = time.Since(started).Milliseconds(), attempts, out.usage
+	r.DurationMS, r.Attempts, r.usage = max(0, nowFunc().Sub(started).Milliseconds()), attempts, out.usage
 	switch {
 	case err != nil:
 		r.Status, r.Error = "failed", truncate(err.Error(), 500)

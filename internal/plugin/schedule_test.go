@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -20,10 +21,9 @@ import (
 func boolPtr(v bool) *bool        { return &v }
 func floatPtr(v float64) *float64 { return &v }
 
-func httpResp(status int, body string) (json.RawMessage, error) {
-	raw, err := json.Marshal(map[string]any{"StatusCode": status, "Body": []byte(body)})
-	return json.RawMessage(raw), err
-}
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestCheckVerdictTable(t *testing.T) {
 	candyCorrect := &candyRecord{record: record{Status: "correct"}}
@@ -181,8 +181,6 @@ func TestScheduleSlotComputationAndRestart(t *testing.T) {
 			return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":30}]}`), nil
 		case "host.model.execute_stream":
 			return mockModelResponse("21"), nil
-		case "host.http.do":
-			return httpResp(200, `{"status":"ok"}`)
 		}
 		return nil, fmt.Errorf("unexpected %s", method)
 	})
@@ -285,18 +283,46 @@ func TestSchedulerLifecycleSingleGoroutine(t *testing.T) {
 }
 
 type recordedPatch struct {
-	URL      string
-	Auth     string
-	Name     string
-	Priority int
+	Method      string
+	Path        string
+	Auth        string
+	ContentType string
+	Name        string
+	Priority    int
 }
 
 func TestScheduleRoundDegradeUnknownAndPriorityApplication(t *testing.T) {
 	setupTest(t)
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, shanghaiLoc)
 	nowFunc = func() time.Time { return now }
+
+	var muAnswers sync.Mutex
+	var patches []recordedPatch
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name     string `json:"name"`
+			Priority int    `json:"priority"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode patch body: %v", err)
+		}
+		muAnswers.Lock()
+		patches = append(patches, recordedPatch{
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			Auth:        r.Header.Get("Authorization"),
+			ContentType: r.Header.Get("Content-Type"),
+			Name:        body.Name,
+			Priority:    body.Priority,
+		})
+		muAnswers.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
 	pluginCfg.ManagementKey = "secret-mgmt-key"
-	pluginCfg.ManagementURL = "http://127.0.0.1:8317"
+	pluginCfg.ManagementURL = srv.URL
 
 	// Tests: candy + pelican (pelican runs once per credential, never on retests, never affects verdicts).
 	records.Schedule.Settings.Tests = []string{"candy", "pelican"}
@@ -305,7 +331,6 @@ func TestScheduleRoundDegradeUnknownAndPriorityApplication(t *testing.T) {
 	records.Schedule.Tiers["locked"] = tierState{Tier: "healthy", Since: now.Add(-24 * time.Hour)}
 	records.Schedule.Settings.Locked = []string{"locked"}
 
-	var muAnswers sync.Mutex
 	// a: bad, bad, bad -> degraded (PATCH 1)
 	// b: bad, ok -> unknown (PATCH 20)
 	// locked: bad, bad, bad -> degraded (NEVER PATCHed)
@@ -315,7 +340,6 @@ func TestScheduleRoundDegradeUnknownAndPriorityApplication(t *testing.T) {
 		"locked": {"20", "20", "20"},
 	}
 	pelicanCalls := map[string]int{}
-	var patches []recordedPatch
 
 	hostCall = streamHost(func(method string, payload any) (json.RawMessage, error) {
 		switch method {
@@ -342,23 +366,6 @@ func TestScheduleRoundDegradeUnknownAndPriorityApplication(t *testing.T) {
 			}
 			pelicanCalls[authID]++
 			return mockModelResponse("```html\n<svg>" + authID + "</svg>\n```"), nil
-		case "host.http.do":
-			p := payload.(map[string]any)
-			var body struct {
-				Name     string `json:"name"`
-				Priority int    `json:"priority"`
-			}
-			_ = json.Unmarshal(p["body"].([]byte), &body)
-			headers := p["headers"].(map[string][]string)
-			muAnswers.Lock()
-			patches = append(patches, recordedPatch{
-				URL:      p["url"].(string),
-				Auth:     headers["Authorization"][0],
-				Name:     body.Name,
-				Priority: body.Priority,
-			})
-			muAnswers.Unlock()
-			return httpResp(200, `{"status":"ok"}`)
 		}
 		return nil, fmt.Errorf("unexpected %s", method)
 	})
@@ -406,16 +413,17 @@ func TestScheduleRoundDegradeUnknownAndPriorityApplication(t *testing.T) {
 	if len(records.Candies["a"]) != 3 || len(records.Candies["b"]) != 2 || len(records.Pelicans["a"]) != 1 {
 		t.Fatalf("per-test history counts wrong: a=%d b=%d pel=%d", len(records.Candies["a"]), len(records.Candies["b"]), len(records.Pelicans["a"]))
 	}
-	// Exactly 2 PATCHes sent (a -> 1, b -> 20); locked never PATCHed.
+	// Exactly 2 PATCHes sent (a -> 1, b -> 20) with exact method, path, headers, and JSON body; locked never PATCHed.
 	if len(patches) != 2 {
 		t.Fatalf("patches = %+v, want 2", patches)
 	}
+	wantByName := map[string]int{"a": 1, "b": 20}
 	for _, p := range patches {
-		if p.URL != "http://127.0.0.1:8317/v8/management/credentials/fields" || p.Auth != "Bearer secret-mgmt-key" {
-			t.Fatalf("unexpected patch target/auth: %+v", p)
+		if p.Method != http.MethodPatch || p.Path != "/v8/management/credentials/fields" || p.Auth != "Bearer secret-mgmt-key" || p.ContentType != "application/json" {
+			t.Fatalf("unexpected patch request: %+v", p)
 		}
-		if p.Name == "locked" {
-			t.Fatal("locked credential was PATCHed")
+		if wantPrio, ok := wantByName[p.Name]; !ok || p.Priority != wantPrio {
+			t.Fatalf("unexpected patch payload: %+v", p)
 		}
 	}
 	if records.Schedule.Tiers["a"].Tier != "degraded" || records.Schedule.Tiers["b"].Tier != "unknown" || records.Schedule.Tiers["locked"].Tier != "degraded" {
@@ -431,7 +439,20 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 		setupTest(t)
 		now := time.Date(2026, 12, 21, 10, 0, 0, 0, shanghaiLoc)
 		nowFunc = func() time.Time { return now }
+
+		var patchedPriority atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Priority int `json:"priority"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			patchedPriority.Store(int32(body.Priority))
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
 		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
 		records.Schedule.Settings.Tests = []string{"candy"}
 		records.Schedule.Tiers["a"] = tierState{Tier: "degraded", Since: now.Add(-12 * time.Hour)}
 
@@ -440,20 +461,12 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 			waited += d
 			return nil
 		}
-		var patchedPriority int
-		hostCall = streamHost(func(method string, payload any) (json.RawMessage, error) {
+		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
 			switch method {
 			case "host.auth.list":
 				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":1}]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				var body struct {
-					Priority int `json:"priority"`
-				}
-				_ = json.Unmarshal(payload.(map[string]any)["body"].([]byte), &body)
-				patchedPriority = body.Priority
-				return httpResp(200, `{"status":"ok"}`)
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -461,14 +474,20 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 		scheduleRunResponse([]byte(`{}`))
 		waitActiveRuns()
 		rc := records.Schedule.Rounds[0].Credentials[0]
-		if waited != 240*time.Second || !slices.Equal(rc.Checks, []string{"ok", "ok", "ok"}) || rc.TierAfter != "healthy" || patchedPriority != 30 || !rc.Applied {
-			t.Fatalf("recovery failed: waited=%v rc=%+v patched=%d", waited, rc, patchedPriority)
+		if waited != 240*time.Second || !slices.Equal(rc.Checks, []string{"ok", "ok", "ok"}) || rc.TierAfter != "healthy" || patchedPriority.Load() != 30 || !rc.Applied {
+			t.Fatalf("recovery failed: waited=%v rc=%+v patched=%d", waited, rc, patchedPriority.Load())
 		}
 	})
 
 	t.Run("all_degraded_sends_no_patch", func(t *testing.T) {
 		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("all-degraded round must not send any PATCH")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
 		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
 		records.Schedule.Settings.Tests = []string{"candy"}
 		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
 			switch method {
@@ -476,8 +495,6 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":30},{"id":"b","name":"b.json","provider":"codex","priority":30}]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("20"), nil
-			case "host.http.do":
-				t.Fatal("all-degraded round must not send any PATCH")
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -496,7 +513,13 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 
 	t.Run("auto_priority_off", func(t *testing.T) {
 		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("AutoPriority=false must not send PATCH")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
 		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
 		records.Schedule.Settings.Tests = []string{"candy"}
 		records.Schedule.Settings.AutoPriority = false
 		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
@@ -505,8 +528,6 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":5}]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				t.Fatal("AutoPriority=false must not send PATCH")
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -522,7 +543,13 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 
 	t.Run("missing_management_key", func(t *testing.T) {
 		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("missing management-key must not send PATCH")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
 		pluginCfg.ManagementKey = ""
+		pluginCfg.ManagementURL = srv.URL
 		records.Schedule.Settings.Tests = []string{"candy"}
 		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
 			switch method {
@@ -530,8 +557,6 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":5}]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				t.Fatal("missing management-key must not send PATCH")
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -547,18 +572,21 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 	for _, status := range []int{401, 403} {
 		t.Run(fmt.Sprintf("http_%d_stops_remaining_patches", status), func(t *testing.T) {
 			setupTest(t)
-			pluginCfg.ManagementKey = "bad-key"
-			records.Schedule.Settings.Tests = []string{"candy"}
 			var patchCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				patchCalls.Add(1)
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			pluginCfg.ManagementKey = "bad-key"
+			pluginCfg.ManagementURL = srv.URL
+			records.Schedule.Settings.Tests = []string{"candy"}
 			hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
 				switch method {
 				case "host.auth.list":
 					return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":5},{"id":"b","name":"b.json","provider":"codex","priority":5}]}`), nil
 				case "host.model.execute_stream":
 					return mockModelResponse("21"), nil
-				case "host.http.do":
-					patchCalls.Add(1)
-					return httpResp(status, "")
 				}
 				return nil, fmt.Errorf("unexpected %s", method)
 			})
@@ -575,9 +603,31 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 
 	t.Run("http_500_and_transport_error_continue", func(t *testing.T) {
 		setupTest(t)
-		pluginCfg.ManagementKey = "secret-token-xyz"
-		records.Schedule.Settings.Tests = []string{"candy"}
 		var patchCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if patchCalls.Load() == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		baseTransport := managementHTTPClient.Transport
+		managementHTTPClient = &http.Client{
+			Timeout:       managementHTTPClient.Timeout,
+			CheckRedirect: managementHTTPClient.CheckRedirect,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if patchCalls.Add(1) == 2 {
+					return nil, errors.New("dial failed with Bearer secret-token-xyz and repeat secret-token-xyz " + strings.Repeat("x", 250))
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		pluginCfg.ManagementKey = "secret-token-xyz"
+		pluginCfg.ManagementURL = srv.URL
+		records.Schedule.Settings.Tests = []string{"candy"}
 		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
 			switch method {
 			case "host.auth.list":
@@ -588,15 +638,6 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 				]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				switch patchCalls.Add(1) {
-				case 1:
-					return httpResp(500, "")
-				case 2:
-					return nil, errors.New("dial failed with Bearer secret-token-xyz and repeat secret-token-xyz " + strings.Repeat("x", 250))
-				default:
-					return httpResp(200, `{"status":"ok"}`)
-				}
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -614,6 +655,47 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 		}
 	})
 
+	t.Run("redirect_302_not_followed_and_fails", func(t *testing.T) {
+		setupTest(t)
+		var patchCalls, followedCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/followed" {
+				followedCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if patchCalls.Add(1) == 1 {
+				w.Header().Set("Location", "/followed")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
+		records.Schedule.Settings.Tests = []string{"candy"}
+		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
+			switch method {
+			case "host.auth.list":
+				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":5},{"id":"b","name":"b.json","provider":"codex","priority":5}]}`), nil
+			case "host.model.execute_stream":
+				return mockModelResponse("21"), nil
+			}
+			return nil, fmt.Errorf("unexpected %s", method)
+		})
+
+		scheduleRunResponse([]byte(`{}`))
+		waitActiveRuns()
+		round := records.Schedule.Rounds[0]
+		if followedCalls.Load() != 0 || patchCalls.Load() != 2 ||
+			round.Credentials[0].Applied || round.Credentials[0].Error != "HTTP 302" ||
+			!round.Credentials[1].Applied || round.Credentials[1].Error != "" {
+			t.Fatalf("redirect: followed=%d calls=%d creds=%+v", followedCalls.Load(), patchCalls.Load(), round.Credentials)
+		}
+	})
+
 	t.Run("invalid_management_url_skips_patches", func(t *testing.T) {
 		setupTest(t)
 		pluginCfg = pluginConfig{ManagementKey: "key", ManagementURL: "", ManagementURLOK: false}
@@ -624,8 +706,6 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 				return json.RawMessage(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":5}]}`), nil
 			case "host.model.execute_stream":
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				t.Fatal("invalid management-url must not send PATCH")
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})
@@ -669,7 +749,12 @@ func TestScheduleBusyTimeoutAndCancel(t *testing.T) {
 
 	t.Run("cancel_single_credential_via_post_cancel", func(t *testing.T) {
 		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
 		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
 		records.Schedule.Settings.Tests = []string{"candy"}
 		records.Schedule.Tiers["a"] = tierState{Tier: "healthy"}
 
@@ -687,8 +772,6 @@ func TestScheduleBusyTimeoutAndCancel(t *testing.T) {
 					<-releaseA
 				}
 				return mockModelResponse("21"), nil
-			case "host.http.do":
-				return httpResp(200, `{"status":"ok"}`)
 			}
 			return nil, fmt.Errorf("unexpected %s", method)
 		})

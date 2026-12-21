@@ -40,6 +40,7 @@ func setupTest(t *testing.T) {
 	previousSchedInterval, previousRecoveryWait := schedulerInterval, scheduleRecoveryWait
 	previousBusyPoll, previousBusyTimeout := scheduleBusyPollInterval, scheduleBusyWaitTimeout
 	previousSleep := sleepWithContext
+	previousHTTPClient := managementHTTPClient
 	t.Cleanup(func() {
 		Quiesce()
 		configuredCredentials = previousCredentials
@@ -56,6 +57,7 @@ func setupTest(t *testing.T) {
 		schedulerInterval, scheduleRecoveryWait = previousSchedInterval, previousRecoveryWait
 		scheduleBusyPollInterval, scheduleBusyWaitTimeout = previousBusyPoll, previousBusyTimeout
 		sleepWithContext = previousSleep
+		managementHTTPClient = previousHTTPClient
 	})
 	dir := t.TempDir()
 	configuredCredentials = map[string]credential{}
@@ -95,8 +97,8 @@ func TestRegistration(t *testing.T) {
 			t.Errorf("metadata %s is empty", field)
 		}
 	}
-	if version, _ := reg.Result.Metadata["Version"].(string); version != "0.5.1-lp.1" {
-		t.Errorf("metadata Version = %q, want 0.5.1-lp.1", version)
+	if version, _ := reg.Result.Metadata["Version"].(string); version != "0.5.2-lp.1" {
+		t.Errorf("metadata Version = %q, want 0.5.2-lp.1", version)
 	}
 	hostCall = func(string, any) (json.RawMessage, error) { return json.RawMessage(`{"files":[]}`), nil }
 	for path, status := range map[string]int{"/state/": http.StatusOK, "/missing": http.StatusNotFound} {

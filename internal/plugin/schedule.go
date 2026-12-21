@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -30,12 +31,18 @@ const (
 var (
 	shanghaiLoc = mustLoadShanghai()
 
-	// Injectable timings for unit tests.
+	// Injectable timings and HTTP client for unit tests.
 	schedulerInterval        = 30 * time.Second
 	scheduleRecoveryWait     = 240 * time.Second
 	scheduleBusyPollInterval = 10 * time.Second
 	scheduleBusyWaitTimeout  = 30 * time.Minute
 	sleepWithContext         = defaultSleepWithContext
+
+	managementHTTPClient = &http.Client{
+		Timeout:       15 * time.Second,
+		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 
 	// Guarded by mu.
 	runningRound *roundRecord
@@ -571,7 +578,7 @@ func executeScheduleRound(gen *runGeneration, round roundRecord, settings schedu
 		return
 	}
 
-	applyRoundPriorities(&round, settings)
+	applyRoundPriorities(gen.ctx, &round, settings)
 	finishRound(round, "", false)
 }
 
@@ -883,7 +890,7 @@ func desiredPriority(p tierPriorities, tier string) int {
 	}
 }
 
-func applyRoundPriorities(round *roundRecord, settings scheduleSettings) {
+func applyRoundPriorities(ctx context.Context, round *roundRecord, settings scheduleSettings) {
 	judged, degraded := 0, 0
 	for _, rc := range round.Credentials {
 		if rc.Skipped != "" {
@@ -950,7 +957,7 @@ func applyRoundPriorities(round *roundRecord, settings scheduleSettings) {
 		return
 	}
 
-	// Step 6: PATCH each remaining credential via host.http.do.
+	// Step 6: PATCH each remaining credential directly against CPA's management API.
 	patchURL := baseURL.JoinPath("v8", "management", "credentials", "fields").String()
 	for _, ch := range changes {
 		rc := &round.Credentials[ch.idx]
@@ -960,30 +967,22 @@ func applyRoundPriorities(round *roundRecord, settings scheduleSettings) {
 			rc.Error = sanitizeRoundError(err.Error(), cfg.ManagementKey)
 			continue
 		}
-		raw, err := hostCall("host.http.do", map[string]any{
-			"method": http.MethodPatch,
-			"url":    patchURL,
-			"headers": map[string][]string{
-				"Authorization": {"Bearer " + cfg.ManagementKey},
-				"Content-Type":  {"application/json"},
-			},
-			"body": body,
-		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(body))
 		if err != nil {
 			rc.Applied = false
 			rc.Error = sanitizeRoundError(err.Error(), cfg.ManagementKey)
 			continue
 		}
-		var resp struct {
-			StatusCode int         `json:"StatusCode"`
-			Headers    http.Header `json:"Headers"`
-			Body       []byte      `json:"Body"`
-		}
-		if err := json.Unmarshal(raw, &resp); err != nil {
+		req.Header.Set("Authorization", "Bearer "+cfg.ManagementKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := managementHTTPClient.Do(req)
+		if err != nil {
 			rc.Applied = false
 			rc.Error = sanitizeRoundError(err.Error(), cfg.ManagementKey)
 			continue
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			rc.Applied = true
 			continue

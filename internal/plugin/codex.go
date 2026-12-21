@@ -13,11 +13,11 @@ import (
 	"time"
 )
 
-// A Codex turn is the first request of a new codex-tui 0.163.0 thread on Responses Lite.
+// A Codex turn is the first request of a new codex-tui 0.177.4 thread on Responses Lite.
 // data/codex_context.json holds that client's tools, base instructions and turn context, taken
 // from a request captured on Linux with the machine's paths replaced by /home/user/workspace.
 const (
-	codexUserAgent   = "codex-tui/0.163.0 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.163.0)"
+	codexUserAgent   = "codex-tui/0.177.4 (Debian 13.0.0; x86_64) xterm-ghostty (codex-tui; 0.177.4)"
 	codexEnvironment = `<environment_context>
   <cwd>/home/user/workspace</cwd>
   <shell>bash</shell>

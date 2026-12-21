@@ -13,9 +13,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"cpa-codex-candy-eval/internal/fingerprint"
 )
 
-func boolPtr(v bool) *bool { return &v }
+func boolPtr(v bool) *bool        { return &v }
+func floatPtr(v float64) *float64 { return &v }
 
 func httpResp(status int, body string) (json.RawMessage, error) {
 	raw, err := json.Marshal(map[string]any{"StatusCode": status, "Body": []byte(body)})
@@ -29,9 +32,12 @@ func TestCheckVerdictTable(t *testing.T) {
 	candySkipped := &candyRecord{record: record{Status: "skipped"}}
 
 	fpMatch := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(true)}
-	fpMismatch := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(false)}
+	fpMismatchHigh := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(false), Attribution: &fingerprint.Attribution{Probability: floatPtr(0.9)}}
+	fpMismatchBoundary := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(false), Attribution: &fingerprint.Attribution{Probability: floatPtr(0.5)}}
+	fpMismatchLow := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(false), Attribution: &fingerprint.Attribution{Probability: floatPtr(0.3)}}
+	fpMismatchNilProb := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: boolPtr(false), Attribution: &fingerprint.Attribution{Probability: nil}}
 	fpPartialMatch := &fingerprintRecord{record: record{Status: "partial"}, ModelMatch: boolPtr(true)}
-	fpPartialMismatch := &fingerprintRecord{record: record{Status: "partial"}, ModelMatch: boolPtr(false)}
+	fpPartialMismatch := &fingerprintRecord{record: record{Status: "partial"}, ModelMatch: boolPtr(false), Attribution: &fingerprint.Attribution{Probability: floatPtr(0.9)}}
 	fpPartialNoMatch := &fingerprintRecord{record: record{Status: "partial"}, ModelMatch: nil}
 	fpNotModel := &fingerprintRecord{record: record{Status: "completed"}, ModelMatch: nil}
 	fpFailed := &fingerprintRecord{record: record{Status: "failed"}, ModelMatch: nil}
@@ -46,13 +52,22 @@ func TestCheckVerdictTable(t *testing.T) {
 		want         string
 	}{
 		{"wrong + match", true, candyWrong, true, fpMatch, "bad"},
-		{"wrong + mismatch", true, candyWrong, true, fpMismatch, "bad"},
+		{"wrong + mismatch high", true, candyWrong, true, fpMismatchHigh, "bad"},
+		{"wrong + mismatch low", true, candyWrong, true, fpMismatchLow, "bad"},
+		{"wrong + partial mismatch", true, candyWrong, true, fpPartialMismatch, "bad"},
 		{"wrong + failed", true, candyWrong, true, fpFailed, "bad"},
 		{"wrong + fp disabled", true, candyWrong, false, nil, "bad"},
-		{"correct + mismatch", true, candyCorrect, true, fpMismatch, "bad"},
-		{"correct + partial mismatch", true, candyCorrect, true, fpPartialMismatch, "bad"},
-		{"failed + mismatch", true, candyFailed, true, fpMismatch, "bad"},
-		{"candy disabled + mismatch", false, nil, true, fpMismatch, "bad"},
+		{"correct + completed mismatch prob 0.9", true, candyCorrect, true, fpMismatchHigh, "bad"},
+		{"correct + completed mismatch prob 0.5", true, candyCorrect, true, fpMismatchBoundary, "bad"},
+		{"correct + completed mismatch prob 0.3", true, candyCorrect, true, fpMismatchLow, "unknown"},
+		{"correct + completed mismatch prob nil", true, candyCorrect, true, fpMismatchNilProb, "unknown"},
+		{"correct + partial mismatch", true, candyCorrect, true, fpPartialMismatch, "unknown"},
+		{"failed + completed mismatch prob 0.9", true, candyFailed, true, fpMismatchHigh, "bad"},
+		{"failed + completed mismatch prob 0.3", true, candyFailed, true, fpMismatchLow, "unknown"},
+		{"failed + partial mismatch", true, candyFailed, true, fpPartialMismatch, "unknown"},
+		{"candy disabled + completed mismatch prob 0.9", false, nil, true, fpMismatchHigh, "bad"},
+		{"candy disabled + completed mismatch prob 0.3", false, nil, true, fpMismatchLow, "unknown"},
+		{"candy disabled + partial mismatch", false, nil, true, fpPartialMismatch, "unknown"},
 		{"correct + match", true, candyCorrect, true, fpMatch, "ok"},
 		{"correct + partial match", true, candyCorrect, true, fpPartialMatch, "ok"},
 		{"candy disabled + match", false, nil, true, fpMatch, "ok"},

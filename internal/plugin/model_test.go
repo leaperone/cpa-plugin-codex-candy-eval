@@ -2,10 +2,14 @@ package plugin
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -314,4 +318,79 @@ func TestReadResponseStreamChecksContextEveryIteration(t *testing.T) {
 	if reads.Load() != 1 || closes.Load() != 1 {
 		t.Fatalf("reads=%d closes=%d, want 1 and 1", reads.Load(), closes.Load())
 	}
+}
+
+func TestReadResponseStreamRealCaptureRandomChunks(t *testing.T) {
+	setupTest(t)
+	capture, err := os.ReadFile("testdata/candy_stream.sse")
+	if err != nil {
+		t.Fatalf("read testdata/candy_stream.sse: %v", err)
+	}
+	const trials = 300
+	type streamState struct {
+		rng    *rand.Rand
+		offset int
+		buf    []byte
+	}
+	states := make([]streamState, trials)
+	for i := range trials {
+		states[i].rng = rand.New(rand.NewSource(int64(i + 1)))
+	}
+	hostCall = func(method string, payload any) (json.RawMessage, error) {
+		if method != "host.model.stream_read" {
+			return nil, fmt.Errorf("unexpected %s", method)
+		}
+		idx, err := strconv.Atoi(payload.(map[string]any)["stream_id"].(string))
+		if err != nil {
+			return nil, err
+		}
+		st := &states[idx]
+		if st.offset >= len(capture) {
+			return json.RawMessage(`{"done":true}`), nil
+		}
+		size := 1 + st.rng.Intn(1000)
+		end := min(st.offset+size, len(capture))
+		chunk := capture[st.offset:end]
+		st.offset = end
+		st.buf = append(st.buf[:0], `{"payload":"`...)
+		st.buf = base64.StdEncoding.AppendEncode(st.buf, chunk)
+		if st.offset >= len(capture) {
+			st.buf = append(st.buf, `","done":true}`...)
+		} else {
+			st.buf = append(st.buf, `","done":false}`...)
+		}
+		return json.RawMessage(st.buf), nil
+	}
+
+	jobs := make(chan int, trials)
+	for i := range trials {
+		jobs <- i
+	}
+	close(jobs)
+
+	workers := runtime.GOMAXPROCS(0)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				out, err := readResponseStream(context.Background(), strconv.Itoa(i))
+				if err != nil {
+					t.Errorf("seed %d: readResponseStream failed: %v", i+1, err)
+					return
+				}
+				if !out.completed() {
+					t.Errorf("seed %d: response not completed: status=%q error=%s", i+1, out.Status, out.Error)
+					return
+				}
+				ans, err := answerOf(out)
+				if err != nil || strings.TrimSpace(ans.Answer) == "" {
+					t.Errorf("seed %d: answerOf failed or empty: ans=%q err=%v", i+1, ans.Answer, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

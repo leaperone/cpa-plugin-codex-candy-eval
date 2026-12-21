@@ -787,10 +787,12 @@ func runScheduledCredential(roundCtx context.Context, sem chan struct{}, auth cr
 	return rc
 }
 
-// checkVerdict computes one check's verdict ("ok", "bad", or "unknown") per D4.
+// checkVerdict computes one check's verdict ("ok", "bad", or "unknown") per D4 and R11.
 func checkVerdict(candyEnabled bool, candy *candyRecord, fpEnabled bool, fp *fingerprintRecord) string {
 	candyBad := candyEnabled && candy != nil && candy.Status == "wrong"
-	fpBad := fpEnabled && fp != nil && (fp.Status == "completed" || fp.Status == "partial") && fp.ModelMatch != nil && !*fp.ModelMatch
+	fpBad := fpEnabled && fp != nil && fp.Status == "completed" &&
+		fp.ModelMatch != nil && !*fp.ModelMatch &&
+		fp.Attribution != nil && fp.Attribution.Probability != nil && *fp.Attribution.Probability >= 0.5
 	if candyBad || fpBad {
 		return "bad"
 	}

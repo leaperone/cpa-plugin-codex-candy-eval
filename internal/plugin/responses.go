@@ -172,21 +172,32 @@ func shouldSeparateSSEChunk(events, chunk []byte) bool {
 	if len(events) == 0 || events[len(events)-1] == '\n' {
 		return false
 	}
+	field := startsSSEField(chunk)
+	comment := !field && bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte(":"))
+	if !field && !comment {
+		return false
+	}
 	if events[len(events)-1] == '\r' {
-		return startsSSEField(chunk) || bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte(":"))
+		return true
 	}
 	line := events[bytes.LastIndexByte(events, '\n')+1:]
 	trimmed := bytes.TrimLeft(line, " \t")
 	if data, ok := bytes.CutPrefix(trimmed, []byte("data:")); ok {
 		payload := bytes.TrimSpace(data)
-		if string(payload) == "[DONE]" || json.Valid(payload) {
-			return startsSSEField(chunk) || bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte(":"))
+		if len(payload) == 0 {
+			return false
 		}
+		if string(payload) == "[DONE]" {
+			return true
+		}
+		return payload[len(payload)-1] == '}' && json.Valid(payload)
+	}
+	if !field {
 		return false
 	}
-	for _, field := range []string{"event:", "id:", "retry:"} {
-		if bytes.HasPrefix(trimmed, []byte(field)) {
-			return startsSSEField(chunk)
+	for _, prefix := range []string{"event:", "id:", "retry:"} {
+		if bytes.HasPrefix(trimmed, []byte(prefix)) {
+			return true
 		}
 	}
 	return false

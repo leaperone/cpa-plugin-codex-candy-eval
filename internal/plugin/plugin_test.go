@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,32 +10,70 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cpa-codex-candy-eval/internal/fingerprint"
 )
 
+func waitActiveRuns() {
+	mu.Lock()
+	gen := activeRuns
+	mu.Unlock()
+	gen.wg.Wait()
+}
+
 func setupTest(t *testing.T) {
 	t.Helper()
 	previousCredentials := configuredCredentials
-	previousHost, previousPath, previousLoaded := hostCall, statePath, loaded
+	previousCodexCache := codexMetaCache
+	previousHost, previousPath, previousPelicanDir, previousLoaded := hostCall, statePath, pelicanDir, loaded
 	previousLoadError, previousStorageError := stateLoadError, storageError
 	previousRecords, previousRunning, previousInspections := records, running, inspections
-	previousRunCtx, previousStopRuns, previousRetryDelay := runCtx, stopRuns, retryDelay
+	previousActiveRuns, previousRetryDelay := activeRuns, retryDelay
+	previousCfg, previousCfgErr := pluginCfg, configError
+	previousNow := nowFunc
+	previousStateSeq, previousPending, previousSavedSeq := stateSeq, pendingSnapshot, savedSeq
+	previousRunningRound, previousLastRoundID := runningRound, lastRoundID
+	previousLastRecordID := lastRecordID.Load()
+	previousSchedInterval, previousRecoveryWait := schedulerInterval, scheduleRecoveryWait
+	previousBusyPoll, previousBusyTimeout := scheduleBusyPollInterval, scheduleBusyWaitTimeout
+	previousSleep := sleepWithContext
 	t.Cleanup(func() {
-		tasks.Wait()
+		Quiesce()
 		configuredCredentials = previousCredentials
-		hostCall, statePath, loaded = previousHost, previousPath, previousLoaded
+		codexMetaCache = previousCodexCache
+		hostCall, statePath, pelicanDir, loaded = previousHost, previousPath, previousPelicanDir, previousLoaded
 		stateLoadError, storageError = previousLoadError, previousStorageError
 		records, running, inspections = previousRecords, previousRunning, previousInspections
-		runCtx, stopRuns, retryDelay = previousRunCtx, previousStopRuns, previousRetryDelay
+		activeRuns, retryDelay = previousActiveRuns, previousRetryDelay
+		pluginCfg, configError = previousCfg, previousCfgErr
+		nowFunc = previousNow
+		stateSeq, pendingSnapshot, savedSeq = previousStateSeq, previousPending, previousSavedSeq
+		runningRound, lastRoundID = previousRunningRound, previousLastRoundID
+		lastRecordID.Store(previousLastRecordID)
+		schedulerInterval, scheduleRecoveryWait = previousSchedInterval, previousRecoveryWait
+		scheduleBusyPollInterval, scheduleBusyWaitTimeout = previousBusyPoll, previousBusyTimeout
+		sleepWithContext = previousSleep
 	})
+	dir := t.TempDir()
 	configuredCredentials = map[string]credential{}
-	statePath, loaded = filepath.Join(t.TempDir(), "state.json"), false
+	codexMetaCache = map[string]cachedCodexMeta{}
+	statePath, pelicanDir, loaded = filepath.Join(dir, "state.json"), filepath.Join(dir, "pelicans"), false
 	stateLoadError, storageError = nil, ""
 	records, running, inspections = emptyState(), map[string]*progress{}, map[string]inspection{}
-	runCtx, stopRuns = context.WithCancel(context.Background())
+	activeRuns = newRunGeneration()
+	pluginCfg, configError = defaultPluginConfig(), ""
+	nowFunc = time.Now
+	stateSeq, pendingSnapshot, savedSeq = 0, stateSnapshot{}, 0
+	runningRound, lastRoundID = nil, 0
+	lastRecordID.Store(0)
+	schedulerInterval = 30 * time.Second
+	scheduleRecoveryWait = 240 * time.Second
+	scheduleBusyPollInterval = 10 * time.Second
+	scheduleBusyWaitTimeout = 30 * time.Minute
+	sleepWithContext = defaultSleepWithContext
 	retryDelay = time.Millisecond
 	hostCall = func(method string, _ any) (json.RawMessage, error) {
 		t.Errorf("unexpected host call: %s", method)
@@ -57,6 +94,9 @@ func TestRegistration(t *testing.T) {
 		if value, _ := reg.Result.Metadata[field].(string); value == "" {
 			t.Errorf("metadata %s is empty", field)
 		}
+	}
+	if version, _ := reg.Result.Metadata["Version"].(string); version != "0.5.0-lp.1" {
+		t.Errorf("metadata Version = %q, want 0.5.0-lp.1", version)
 	}
 	hostCall = func(string, any) (json.RawMessage, error) { return json.RawMessage(`{"files":[]}`), nil }
 	for path, status := range map[string]int{"/state/": http.StatusOK, "/missing": http.StatusNotFound} {
@@ -152,6 +192,85 @@ func TestStateCredentialPlans(t *testing.T) {
 	}
 }
 
+func TestStateEnrichCodexCache(t *testing.T) {
+	setupTest(t)
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	nowFunc = func() time.Time { return now }
+
+	var getCalls atomic.Int32
+	failGet := false
+	plan := "pro"
+	useSIWC := true
+
+	hostCall = func(method string, _ any) (json.RawMessage, error) {
+		if method == "host.auth.list" {
+			return json.RawMessage(`{"files":[{"id":"codex-1","name":"a.json","provider":"codex","auth_index":"idx-1"}]}`), nil
+		}
+		if method == "host.auth.get" {
+			getCalls.Add(1)
+			if failGet {
+				return nil, fmt.Errorf("temporary host error")
+			}
+			return json.Marshal(map[string]any{
+				"json": map[string]any{
+					"plan_type": plan,
+					"use_siwc":  useSIWC,
+					"siwc": map[string]string{
+						"access_token":  "a",
+						"refresh_token": "r",
+						"client_id":     "c",
+					},
+				},
+			})
+		}
+		return nil, fmt.Errorf("unexpected %s", method)
+	}
+
+	readStateView := func() credentialView {
+		resp := stateResponse()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("state = %d %s", resp.StatusCode, resp.Body)
+		}
+		var out struct {
+			Credentials []credentialView `json:"credentials"`
+		}
+		if err := json.Unmarshal(resp.Body, &out); err != nil || len(out.Credentials) != 1 {
+			t.Fatalf("decode = %v, creds = %+v", err, out.Credentials)
+		}
+		return out.Credentials[0]
+	}
+
+	// First call fetches from host.auth.get.
+	v := readStateView()
+	if getCalls.Load() != 1 || v.PlanType != "pro" || !v.SIWCBound || !v.UseSIWC {
+		t.Fatalf("initial = %+v calls=%d", v, getCalls.Load())
+	}
+
+	// Second call within 60 s reuses cached result without calling host.auth.get.
+	now = now.Add(30 * time.Second)
+	v = readStateView()
+	if getCalls.Load() != 1 || v.PlanType != "pro" || !v.SIWCBound || !v.UseSIWC {
+		t.Fatalf("cached = %+v calls=%d", v, getCalls.Load())
+	}
+
+	// After 60 s, host.auth.get error preserves last known values instead of resetting them.
+	now = now.Add(31 * time.Second)
+	failGet = true
+	v = readStateView()
+	if getCalls.Load() != 2 || v.PlanType != "pro" || !v.SIWCBound || !v.UseSIWC {
+		t.Fatalf("fallback on error = %+v calls=%d", v, getCalls.Load())
+	}
+
+	// When host.auth.get recovers, new values are picked up.
+	failGet = false
+	plan = "plus"
+	useSIWC = false
+	v = readStateView()
+	if getCalls.Load() != 3 || v.PlanType != "plus" || !v.SIWCBound || v.UseSIWC {
+		t.Fatalf("recovered = %+v calls=%d", v, getCalls.Load())
+	}
+}
+
 func TestQuiesceStopsTests(t *testing.T) {
 	setupTest(t)
 	gate, started := make(chan struct{}), make(chan struct{}, 3)
@@ -166,7 +285,7 @@ func TestQuiesceStopsTests(t *testing.T) {
 		<-gate
 		return mockModelResponse("21"), nil
 	})
-	defer func() { close(gate); tasks.Wait() }()
+	defer func() { close(gate); waitActiveRuns() }()
 	candy := []byte(`{"credential_ids":["candy"],"model":"gpt-5.5","runs":10}`)
 	fingerprint := []byte(`{"credential_ids":["fingerprint"],"model":"gpt-5.5","concurrency":2}`)
 	if candyRunResponse(candy).StatusCode != 200 || fingerprintRunResponse(fingerprint).StatusCode != 200 {
@@ -183,7 +302,7 @@ func TestQuiesceStopsTests(t *testing.T) {
 	go func() { Quiesce(); close(stopped) }()
 	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
 		mu.Lock()
-		stopping := runCtx.Err() != nil
+		stopping := activeRuns.ctx.Err() != nil
 		mu.Unlock()
 		if stopping {
 			break
@@ -208,7 +327,76 @@ func TestQuiesceStopsTests(t *testing.T) {
 		t.Fatal("quiesce did not stop the tests")
 	}
 	HandleMethod("plugin.reconfigure", nil)
-	if runCtx.Err() != nil {
+	if activeRuns.ctx.Err() != nil {
 		t.Fatal("reconfiguration did not resume the plugin")
+	}
+}
+
+func TestQuiesceReconfigureNoRace(t *testing.T) {
+	setupTest(t)
+	oldGate, newGate := make(chan struct{}), make(chan struct{})
+	oldStarted, newStarted := make(chan struct{}, 1), make(chan struct{}, 1)
+	hostCall = streamHost(func(method string, payload any) (json.RawMessage, error) {
+		if method == "host.auth.list" {
+			return json.RawMessage(`{"files":[{"id":"old","provider":"codex"},{"id":"new","provider":"codex"}]}`), nil
+		}
+		authID := payload.(map[string]any)["auth_id"].(string)
+		if authID == "old" {
+			select {
+			case oldStarted <- struct{}{}:
+			default:
+			}
+			<-oldGate
+		} else {
+			select {
+			case newStarted <- struct{}{}:
+			default:
+			}
+			<-newGate
+		}
+		return mockModelResponse("21"), nil
+	})
+	if r := candyRunResponse([]byte(`{"credential_ids":["old"],"model":"gpt-5.5","runs":1}`)); r.StatusCode != 200 {
+		t.Fatalf("start old: %s", r.Body)
+	}
+	<-oldStarted
+
+	quiesceDone := make(chan struct{})
+	go func() { Quiesce(); close(quiesceDone) }()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		mu.Lock()
+		stopping := activeRuns.ctx.Err() != nil
+		mu.Unlock()
+		if stopping {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(oldGate)
+			close(newGate)
+			t.Fatal("quiesce did not start")
+		}
+	}
+
+	// Reconfigure while Quiesce is still waiting on the old generation's WaitGroup.
+	HandleMethod("plugin.reconfigure", nil)
+	if r := candyRunResponse([]byte(`{"credential_ids":["new"],"model":"gpt-5.5","runs":1}`)); r.StatusCode != 200 {
+		close(oldGate)
+		close(newGate)
+		t.Fatalf("new generation run rejected: %d %s", r.StatusCode, r.Body)
+	}
+	<-newStarted
+
+	close(oldGate)
+	select {
+	case <-quiesceDone:
+	case <-time.After(5 * time.Second):
+		close(newGate)
+		t.Fatal("quiesce did not complete")
+	}
+	close(newGate)
+	waitActiveRuns()
+
+	if len(records.Candies["new"]) != 1 || records.Candies["new"][0].Status != "correct" {
+		t.Fatalf("new generation run did not complete: %+v", records.Candies["new"])
 	}
 }

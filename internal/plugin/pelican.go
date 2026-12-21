@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 )
 
 const pelicanMaxCode = 256 << 10
@@ -50,6 +49,7 @@ func findPelicanVariant(id string) (pelicanVariant, bool) {
 }
 
 // pelicanRecord is one drawn page: its status is completed, failed or skipped.
+// HTML is populated for API responses only and is never persisted in the state file.
 type pelicanRecord struct {
 	record
 	Effort   string `json:"effort"`
@@ -80,35 +80,65 @@ func pelicanRunResponse(body []byte) managementResponse {
 	if !validModelName(req.Model, true) {
 		return jsonError(http.StatusBadRequest, "请选择模型")
 	}
+	if !validEffort(req.Effort, true) {
+		return jsonError(http.StatusBadRequest, "无效的推理强度")
+	}
 	variant, ok := findPelicanVariant(req.Variant)
 	if !ok {
 		return jsonError(http.StatusBadRequest, "请选择版本")
 	}
-	return startRuns("pelican", req.runRequest, 1,
+	if msg := validateRunRequest(&req.runRequest); msg != "" {
+		return jsonError(http.StatusBadRequest, msg)
+	}
+	var evictedSkipped []pelicanRecord
+	resp := startRuns("pelican", req.runRequest, 1,
 		func(id string) {
-			records.Pelicans.add(id, pelicanRecord{record: skippedRecord(req.Model), Effort: req.Effort, Variant: variant.ID})
+			evictedSkipped = append(evictedSkipped, records.Pelicans.add(id, pelicanRecord{record: skippedRecord(req.Model), Effort: req.Effort, Variant: variant.ID})...)
 		},
-		func(ctx context.Context, auth credential, _ *progress) {
+		func(ctx context.Context, auth credential, p *progress) {
 			r := evaluatePelican(ctx, auth, req.Model, req.Effort, variant)
-			mu.Lock()
-			defer mu.Unlock()
-			// Stopping ctx drops the run.
-			if ctx.Err() == nil {
-				records.Pelicans.add(auth.ID, r)
-				_ = saveStateLocked()
+			if ctx.Err() != nil {
+				return
 			}
+			var wroteFile bool
+			if r.Status == "completed" && r.HTML != "" {
+				if err := writePelicanHTML(r.ID, r.HTML); err != nil {
+					r.Status, r.Error = "failed", "保存画面文件失败："+err.Error()
+				} else {
+					wroteFile = true
+				}
+			}
+			r.HTML = ""
+			mu.Lock()
+			if ctx.Err() != nil {
+				mu.Unlock()
+				if wroteFile {
+					_ = removePelicanHTML(r.ID)
+				}
+				return
+			}
+			evicted := records.Pelicans.add(auth.ID, r)
+			p.Done++
+			snap, err := snapshotStateLocked()
+			mu.Unlock()
+			if err == nil {
+				_ = persistState(snap)
+			}
+			deletePelicanFiles(evicted)
 		})
+	deletePelicanFiles(evictedSkipped)
+	return resp
 }
 
 func evaluatePelican(ctx context.Context, auth credential, model, effort string, variant pelicanVariant) pelicanRecord {
-	started := time.Now()
+	started := nowFunc()
 	r := pelicanRecord{record: newRecord(model, started), Effort: effort, Variant: variant.ID}
 	var page string
 	out, attempts, err := askCodex(ctx, auth, model, effort, "", variant.Prompt, answerTimeout, func(answer string) (err error) {
 		page, err = variant.page(answer)
 		return err
 	})
-	r.DurationMS, r.Attempts, r.usage = time.Since(started).Milliseconds(), attempts, out.usage
+	r.DurationMS, r.Attempts, r.usage = max(0, nowFunc().Sub(started).Milliseconds()), attempts, out.usage
 	if err != nil {
 		r.Status, r.Error = "failed", truncate(err.Error(), 500)
 		return r

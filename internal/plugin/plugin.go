@@ -14,7 +14,7 @@ import (
 
 const (
 	pluginID      = "cpa-codex-candy-eval"
-	pluginVersion = "0.4.9-lp.1"
+	pluginVersion = "0.5.0-lp.1"
 	ABIVersion    = 1
 	// rpcSchemaVersion is the version of CPA's plugin RPC contract, not of the state file.
 	rpcSchemaVersion = 6
@@ -28,11 +28,24 @@ func SetHostCall(call func(string, any) (json.RawMessage, error)) {
 	hostCall = call
 }
 
+type runGeneration struct {
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	schedWG          sync.WaitGroup
+	schedulerStarted bool
+}
+
+func newRunGeneration() *runGeneration {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &runGeneration{ctx: ctx, cancel: cancel}
+}
+
 var (
-	mu    sync.Mutex
-	tasks sync.WaitGroup
-	// runCtx carries every test run; Quiesce ends it and the next registration renews it.
-	runCtx, stopRuns = context.WithCancel(context.Background())
+	mu sync.Mutex
+	// activeRuns carries the current generation of test runs; Quiesce cancels it and waits on its own
+	// WaitGroup, while the next registration installs a fresh generation so Add and Wait never race.
+	activeRuns = newRunGeneration()
 )
 
 type Envelope struct {
@@ -71,10 +84,12 @@ func HandleMethod(method string, request []byte) (response []byte) {
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
 		loadState()
+		applyPluginConfig(request)
 		mu.Lock()
-		if runCtx.Err() != nil {
-			runCtx, stopRuns = context.WithCancel(context.Background())
+		if activeRuns.ctx.Err() != nil {
+			activeRuns = newRunGeneration()
 		}
+		startSchedulerLocked(activeRuns)
 		mu.Unlock()
 		return okEnvelope(map[string]any{
 			"schema_version": rpcSchemaVersion,
@@ -84,7 +99,7 @@ func HandleMethod(method string, request []byte) (response []byte) {
 				"Author":           "haowang02",
 				"GitHubRepository": "https://github.com/haowang02/cpa-plugin-codex-candy-eval",
 				"Logo":             "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(logoSVG)),
-				"ConfigFields":     []any{},
+				"ConfigFields":     pluginConfigFields,
 			},
 			"capabilities": map[string]bool{"management_api": true},
 		})
@@ -98,6 +113,7 @@ func HandleMethod(method string, request []byte) (response []byte) {
 			"resources": []map[string]string{{"Path": uiPath, "Menu": "Codex 降智测试", "Description": "通过糖果题、指纹检测和画鹈鹕检测 CPA 凭证"}},
 		})
 	case "management.handle":
+		loadState()
 		var req managementRequest
 		if err := json.Unmarshal(request, &req); err != nil {
 			return errorEnvelope("invalid_request", err.Error(), http.StatusBadRequest)
@@ -144,10 +160,15 @@ var routes = func() []route {
 		{http.MethodDelete, "/siwc/records", "Clear SIWC test records", clearRecords("siwc")},
 		{http.MethodPost, "/inspection", "Inspect credentials with the candy test or fingerprint detection", withBody(inspectionRunResponse)},
 		{http.MethodGet, "/inspection", "View the latest inspection of a test", func(req managementRequest) managementResponse { return inspectionResponse(req.Query.Get("test")) }},
+		{http.MethodGet, "/schedule", "View schedule settings, credential tiers and recent rounds", func(managementRequest) managementResponse { return scheduleGetResponse() }},
+		{http.MethodPut, "/schedule", "Update schedule settings", withBody(schedulePutResponse)},
+		{http.MethodPost, "/schedule/run", "Run a scheduled inspection round immediately", withBody(scheduleRunResponse)},
+		{http.MethodGet, "/schedule/round", "View details of one inspection round", func(req managementRequest) managementResponse { return scheduleRoundResponse(req.Query.Get("id")) }},
 	}
 }()
 
 func handleManagement(req managementRequest) managementResponse {
+	loadState()
 	path := strings.TrimRight(req.Path, "/")
 	if req.Method == http.MethodGet && path == uiPath {
 		return managementResponse{
@@ -187,23 +208,30 @@ func stateResponse() managementResponse {
 	// Host calls must stay outside the records lock.
 	for i := range auths {
 		if auths[i].Source == credentialSourceFile && auths[i].Provider == "codex" {
-			auths[i] = enrichCodexCredential(auths[i])
+			auths[i] = enrichCodexCredentialCached(auths[i])
 		}
 	}
 	mu.Lock()
-	defer mu.Unlock()
+	pruneCodexMetaCacheLocked(auths)
 	views := make([]credentialView, len(auths))
 	for i, auth := range auths {
+		var prog *progress
+		if p := running[auth.ID]; p != nil {
+			cp := *p
+			prog = &cp
+		}
 		views[i] = credentialView{
 			credential:   auth,
-			Running:      running[auth.ID],
+			Running:      prog,
 			Candies:      append([]candyRecord{}, records.Candies[auth.ID]...),
 			Fingerprints: summaries(records.Fingerprints[auth.ID]),
 			Pelicans:     summaries(records.Pelicans[auth.ID]),
 			SIWC:         append([]siwcRecord{}, records.SIWC[auth.ID]...),
 		}
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"credentials": views, "storage_error": storageError})
+	errMsg := storageError
+	mu.Unlock()
+	return jsonResponse(http.StatusOK, map[string]any{"credentials": views, "storage_error": errMsg})
 }
 
 func summaries[T interface{ summary() T }](list []T) []T {
@@ -216,12 +244,14 @@ func summaries[T interface{ summary() T }](list []T) []T {
 
 func Quiesce() {
 	mu.Lock()
-	stopRuns()
+	gen := activeRuns
+	gen.cancel()
 	for _, p := range running {
 		p.Cancelling = true
 	}
 	mu.Unlock()
-	tasks.Wait()
+	gen.schedWG.Wait()
+	gen.wg.Wait()
 }
 
 func mustDecode[T any](data []byte) T {

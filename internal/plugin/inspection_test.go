@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"cpa-codex-candy-eval/internal/fingerprint"
 )
@@ -18,7 +19,7 @@ func TestInspection(t *testing.T) {
 			return json.RawMessage(`{"files":[{"id":"a","name":"a.json","email":"a@x.com","provider":"codex"},{"id":"b","name":"b.json","email":"b@y.com","provider":"codex"}]}`), nil
 		case "host.model.execute_stream":
 			<-gate
-			return mockModelResponse(strings.Repeat("42,", 320)), nil
+			return mockModelResponse(strings.Repeat("10,340,", 160)), nil
 		}
 		return nil, fmt.Errorf("unexpected %s", method)
 	})
@@ -37,7 +38,7 @@ func TestInspection(t *testing.T) {
 	}
 
 	// b is out of scope; an earlier result of a, from before the inspection, must not count.
-	records.Fingerprints.add("a", fingerprintRecord{record: record{Model: "test-model", Status: "completed"}, Attribution: &fingerprint.Attribution{Prediction: "test-model"}})
+	records.Fingerprints.add("a", fingerprintRecord{record: record{Time: nowFunc().Add(-time.Hour), Model: "test-model", Status: "completed"}, Attribution: &fingerprint.Attribution{Prediction: "test-model"}})
 	if r := inspectionRunResponse([]byte(`{"test":"fingerprint","model":"test-model","exclude":["*@y.com"]}`)); r.StatusCode != 200 {
 		t.Fatalf("run: %s", r.Body)
 	}
@@ -46,7 +47,7 @@ func TestInspection(t *testing.T) {
 	if !running || verdicts != "a.json=null" {
 		t.Fatalf("running inspection: %v %s", running, verdicts)
 	}
-	tasks.Wait()
+	waitActiveRuns()
 	if running, verdicts := report("fingerprint"); running || verdicts != "a.json=true" {
 		t.Fatalf("finished inspection: %v %s", running, verdicts)
 	}

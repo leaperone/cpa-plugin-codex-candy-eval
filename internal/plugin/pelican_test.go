@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 )
@@ -45,37 +46,50 @@ func TestPelicanRun(t *testing.T) {
 	if response := pelicanRunResponse([]byte(`{"all":true,"model":"m","variant":"pelican"}`)); response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("accepted an unknown variant: %s", response.Body)
 	}
+	if response := pelicanRunResponse([]byte(`{"all":true,"model":"m","effort":"bogus","variant":"original"}`)); response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("accepted an invalid effort: %s", response.Body)
+	}
 	variant = pelicanVariants[0]
 	if response := pelicanRunResponse([]byte(`{"all":true,"model":"m","effort":"none","variant":"original"}`)); response.StatusCode != 200 {
 		t.Fatalf("run: %s", response.Body)
 	}
-	tasks.Wait()
+	waitActiveRuns()
 	page, tool := records.Pelicans["page"][0], records.Pelicans["tool"][0]
-	// A turn that only calls a tool is asked again.
-	if page.HTML != "<svg></svg>" || page.Variant != "original" || page.Error != "" || page.Attempts != 1 || page.OutputTokens != 3 ||
+	// A turn that only calls a tool is asked again. HTML lives on disk, not in state.
+	if page.HTML != "" || page.Status != "completed" || page.Variant != "original" || page.Error != "" || page.Attempts != 1 || page.OutputTokens != 3 ||
 		tool.HTML != "" || tool.Error != "模型调用了工具，没有直接回答" || tool.Attempts != modelAttempts {
 		t.Fatalf("page = %+v, tool = %+v", page, tool)
 	}
-	// Lists carry summaries; the page loads with its record.
+	// State file must never contain HTML.
+	if saved, err := os.ReadFile(statePath); err != nil || bytes.Contains(saved, []byte("<svg>")) {
+		t.Fatalf("state file leaked HTML or missing: err=%v body=%s", err, saved)
+	}
+	// Lists carry summaries; the page loads from file with its record.
 	if state := stateResponse(); bytes.Contains(state.Body, []byte("svg")) || !bytes.Contains(state.Body, []byte(page.ID)) {
 		t.Fatalf("state = %s", state.Body)
 	}
 	var full pelicanRecord
-	if err := json.Unmarshal(recordResponse("pelican", url.Values{"credential_id": {"page"}, "id": {page.ID}}).Body, &full); err != nil || full.HTML != page.HTML {
+	if err := json.Unmarshal(recordResponse("pelican", url.Values{"credential_id": {"page"}, "id": {page.ID}}).Body, &full); err != nil || full.HTML != "<svg></svg>" {
 		t.Fatalf("record = %+v, %v", full, err)
 	}
 	records, loaded = emptyState(), false
 	loadState()
-	if len(records.Pelicans["page"]) != 1 || records.Pelicans["page"][0].HTML != page.HTML {
-		t.Fatal("pelican history did not survive reload")
+	if len(records.Pelicans["page"]) != 1 || records.Pelicans["page"][0].HTML != "" {
+		t.Fatal("pelican history did not survive reload cleanly")
+	}
+	full = pelicanRecord{}
+	if err := json.Unmarshal(recordResponse("pelican", url.Values{"credential_id": {"page"}, "id": {page.ID}}).Body, &full); err != nil || full.HTML != "<svg></svg>" {
+		t.Fatalf("reloaded record = %+v, %v", full, err)
 	}
 	// An SVG image fills the page that shows it.
 	variant = pelicanVariants[1]
 	if response := pelicanRunResponse([]byte(`{"credential_ids":["page"],"model":"m","variant":"all-in-one"}`)); response.StatusCode != 200 {
 		t.Fatalf("run: %s", response.Body)
 	}
-	tasks.Wait()
-	if image := records.Pelicans["page"][1]; image.Variant != "all-in-one" || !strings.HasSuffix(image.HTML, "</style><svg></svg>") {
-		t.Fatalf("image = %+v", image)
+	waitActiveRuns()
+	image := records.Pelicans["page"][1]
+	full = pelicanRecord{}
+	if err := json.Unmarshal(recordResponse("pelican", url.Values{"credential_id": {"page"}, "id": {image.ID}}).Body, &full); err != nil || image.Variant != "all-in-one" || !strings.HasSuffix(full.HTML, "</style><svg></svg>") {
+		t.Fatalf("image = %+v, full = %+v, err = %v", image, full, err)
 	}
 }

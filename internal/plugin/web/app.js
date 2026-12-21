@@ -6,7 +6,8 @@ const DEFAULT_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 const HIDDEN_MODEL = (id) => id.toLowerCase().includes("image");
 // Each test has a tab, a panel and controls whose IDs start with its name.
 const TESTS = ["candy", "fingerprint", "pelican", "siwc"];
-const TEST_LABELS = { candy: "糖果测试", fingerprint: "指纹检测", pelican: "鹈鹕测试", siwc: "SIWC 检测" };
+const TABS = [...TESTS, "schedule"];
+const TEST_LABELS = { candy: "糖果测试", fingerprint: "指纹检测", pelican: "鹈鹕测试", siwc: "SIWC 检测", schedule: "定时巡检" };
 
 let key = initialKey();
 let credentials = [];
@@ -55,6 +56,8 @@ function fillModels() {
   for (const [id, models] of [["candy-model", ids], ["fingerprint-model", unsuffixed], ["pelican-model", ids], ["siwc-model", unsuffixed]]) {
     fillSelect(id, models, $(id).value || preference(id, DEFAULT_MODEL), DEFAULT_MODEL);
   }
+  const scheduleModels = $("schedule-model-list");
+  if (scheduleModels) scheduleModels.innerHTML = unsuffixed.map((id) => `<option value="${esc(id)}"></option>`).join("");
 }
 // Rows are keyed by credential, and an update patches only the markup that changed, so the rest keeps its
 // state, such as focus or a loaded preview.
@@ -126,12 +129,13 @@ function renderPageActions() {
 
 function render() {
   renderPageActions();
-  setNotice("storage-error", storageError);
+  setNotice("storage-error", storageError, "error", { sticky: true });
   renderCredentialFilters();
   renderCandy();
   renderFingerprint();
   renderPelican();
   renderSIWC();
+  if (!$("schedule-panel").hidden) renderSchedule();
 }
 
 function stopPolling() {
@@ -185,6 +189,9 @@ async function load({ refresh = false } = {}) {
     for (const id of candyAnswersExpanded) if (!answers.has(id)) candyAnswersExpanded.delete(id);
     // Failed page loads retry with the next state.
     for (const [key, page] of pelicanPages) if (!pages.has(key) || page instanceof Error) pelicanPages.delete(key);
+    if (!$("schedule-panel").hidden) {
+      await loadSchedule({ signal: controller.signal });
+    }
   } catch (err) {
     if (controller.signal.aborted) return;
     if (err instanceof AuthError) return showLogin(err.message);
@@ -194,7 +201,7 @@ async function load({ refresh = false } = {}) {
     if (loadController === controller) {
       loadController = null;
       render();
-      pollTimer = setTimeout(load, credentials.some(credentialBusy) ? 2500 : 20000);
+      pollTimer = setTimeout(load, credentials.some(credentialBusy) || !!scheduleData?.running_round ? 2500 : 20000);
     }
   }
 }
@@ -242,6 +249,7 @@ function showLogin(message) {
   credentials = [];
   loadError = storageError = "";
   for (const collection of [candySelected, fingerprintSelected, pelicanSelected, siwcSelected, candyExpanded, fingerprintExpanded, pelicanExpanded, siwcExpanded, candyAnswersExpanded, pelicanPages]) collection.clear();
+  resetScheduleState();
   for (const id of notices.keys()) setNotice(id, "");
   hideTip();
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
@@ -276,21 +284,26 @@ function setMasked(masked) {
   }
 }
 function switchTab(name) {
-  for (const test of TESTS) {
-    const active = name === test;
-    $("tab-" + test).setAttribute("aria-selected", active);
-    $("tab-" + test).tabIndex = active ? 0 : -1;
-    $(test + "-panel").hidden = !active;
+  for (const tab of TABS) {
+    const active = name === tab;
+    $("tab-" + tab).setAttribute("aria-selected", active);
+    $("tab-" + tab).tabIndex = active ? 0 : -1;
+    $(tab + "-panel").hidden = !active;
   }
   hideTip();
   savePreference("tab", name);
+  if (name === "pelican") renderPelican();
+  if (name === "schedule") {
+    renderSchedule();
+    if (!$("app").hidden) loadSchedule();
+  }
 }
 function initializeLayout() {
   $("candy-credentials").innerHTML = credentialCard("candy", ["凭证", "最近一次", "正确率", "最近 20 次"]);
   $("fingerprint-credentials").innerHTML = credentialCard("fingerprint", ["凭证", "归因结果", "测试模型", "测试时间"]);
   $("pelican-credentials").innerHTML = credentialCard("pelican", ["凭证", "最近一次", "画面"]);
   $("siwc-credentials").innerHTML = credentialCard("siwc", ["凭证", "最近一次", "使用 SIWC"]);
-  $("notifications").innerHTML = ["flash", "load-error", "catalog-error", "storage-error"].map((id) => `<div id="${id}" class="global-flash" role="alert" hidden><span class="notice-symbol" aria-hidden="true"></span><span class="notice-message"></span><button class="notice-close" type="button" aria-label="隐藏提示" data-tip>${icon("x")}</button></div>`).join("");
+  $("notifications").innerHTML = ["flash", "load-error", "catalog-error", "storage-error"].map((id) => `<div id="${id}" class="global-flash" role="alert" hidden><span class="notice-symbol" aria-hidden="true"></span><span class="notice-message"></span>${id === "storage-error" ? "" : `<button class="notice-close" type="button" aria-label="隐藏提示" data-tip>${icon("x")}</button>`}</div>`).join("");
 }
 
 // Events and initialization.
@@ -301,9 +314,10 @@ initializeCandy();
 initializeSIWC();
 initializeFingerprint();
 initializePelican();
+initializeSchedule();
 document.querySelectorAll("[data-icon]").forEach((el) => { el.outerHTML = icon(el.dataset.icon, el.dataset.class); });
 
-for (const id of ["flash", "load-error", "catalog-error", "storage-error"]) {
+for (const id of ["flash", "load-error", "catalog-error"]) {
   $(id).querySelector(".notice-close").addEventListener("click", () => hideNotice(id));
 }
 
@@ -360,17 +374,17 @@ $("login-form").addEventListener("submit", (e) => {
   start();
 });
 
-for (const name of TESTS) {
+for (const name of TABS) {
   $("tab-" + name).addEventListener("click", () => switchTab(name));
   $("tab-" + name).addEventListener("keydown", (e) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
     e.preventDefault();
-    const next = e.key === "Home" ? TESTS[0] : e.key === "End" ? TESTS.at(-1) : TESTS[(TESTS.indexOf(name) + (e.key === "ArrowRight" ? 1 : -1) + TESTS.length) % TESTS.length];
+    const next = e.key === "Home" ? TABS[0] : e.key === "End" ? TABS.at(-1) : TABS[(TABS.indexOf(name) + (e.key === "ArrowRight" ? 1 : -1) + TABS.length) % TABS.length];
     switchTab(next); $("tab-" + next).focus();
   });
 }
 const savedTab = preference("tab", "candy");
-switchTab(TESTS.includes(savedTab) ? savedTab : "candy");
+switchTab(TABS.includes(savedTab) ? savedTab : "candy");
 
 for (const [test, selection, submit] of [["candy", candySelected, runCandy], ["fingerprint", fingerprintSelected, runFingerprint], ["pelican", pelicanSelected, runPelican], ["siwc", siwcSelected, runSIWC]]) {
   // Each test keeps its own settings, saved by control after the control normalizes its value.

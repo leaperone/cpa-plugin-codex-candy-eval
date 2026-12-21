@@ -52,7 +52,7 @@ func executeResponse(ctx context.Context, auth credential, model string, body an
 	defer closeStream()
 	stop := context.AfterFunc(ctx, closeStream)
 	defer stop()
-	result, err = readResponseStream(stream.ID)
+	result, err = readResponseStream(ctx, stream.ID)
 	if err != nil && ctx.Err() != nil {
 		err = context.Cause(ctx)
 	}
@@ -92,9 +92,12 @@ func (r responseBody) tokenUsage() usage {
 }
 
 // readResponseStream reads a Responses event stream to its end and returns the final response.
-func readResponseStream(id string) (out responseBody, err error) {
+func readResponseStream(ctx context.Context, id string) (out responseBody, err error) {
 	var events []byte
 	for done := false; !done; {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		raw, err := hostCall("host.model.stream_read", map[string]any{"stream_id": id})
 		if err != nil {
 			return out, err
@@ -110,8 +113,8 @@ func readResponseStream(id string) (out responseBody, err error) {
 		if chunk.Error != "" {
 			return out, fmt.Errorf("模型响应流中断：%s", chunk.Error)
 		}
-		// A chunk may end mid-line, or start the next field without a line break.
-		if len(events) > 0 && !bytes.HasSuffix(events, []byte("\n")) && startsSSEField(chunk.Payload) {
+		// Only separate chunks when the buffer is at a line boundary; never split mid-line.
+		if shouldSeparateSSEChunk(events, chunk.Payload) {
 			events = append(events, '\n')
 		}
 		events = append(events, chunk.Payload...)
@@ -165,9 +168,33 @@ func readResponseStream(id string) (out responseBody, err error) {
 	return out, nil
 }
 
+func shouldSeparateSSEChunk(events, chunk []byte) bool {
+	if len(events) == 0 || events[len(events)-1] == '\n' {
+		return false
+	}
+	if events[len(events)-1] == '\r' {
+		return startsSSEField(chunk) || bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte(":"))
+	}
+	line := events[bytes.LastIndexByte(events, '\n')+1:]
+	trimmed := bytes.TrimLeft(line, " \t")
+	if data, ok := bytes.CutPrefix(trimmed, []byte("data:")); ok {
+		payload := bytes.TrimSpace(data)
+		if string(payload) == "[DONE]" || json.Valid(payload) {
+			return startsSSEField(chunk) || bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte(":"))
+		}
+		return false
+	}
+	for _, field := range []string{"event:", "id:", "retry:"} {
+		if bytes.HasPrefix(trimmed, []byte(field)) {
+			return startsSSEField(chunk)
+		}
+	}
+	return false
+}
+
 func startsSSEField(chunk []byte) bool {
 	chunk = bytes.TrimLeft(chunk, " \t")
-	for _, field := range []string{"data:", "event:", "id:", "retry:", ":"} {
+	for _, field := range []string{"data:", "event:", "id:", "retry:"} {
 		if bytes.HasPrefix(chunk, []byte(field)) {
 			return true
 		}

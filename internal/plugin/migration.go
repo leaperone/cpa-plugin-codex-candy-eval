@@ -10,53 +10,93 @@ import (
 
 // stateSchemaVersion is the layout of the state file the plugin writes. Files without schema_version are
 // version 0.
-const stateSchemaVersion = 3
+const stateSchemaVersion = 4
 
 // stateMigrations[v] upgrades the raw JSON of a state file from schema v to v+1.
 var stateMigrations = []func(file map[string]json.RawMessage) error{
 	migrateUnversionedState,
 	addPelicanVariants,
 	func(file map[string]json.RawMessage) error {
-		file["siwc"] = json.RawMessage(`{}`)
+		if _, ok := file["siwc"]; !ok {
+			file["siwc"] = json.RawMessage(`{}`)
+		}
 		return nil
 	},
+	addScheduleState,
 }
 
 // readState decodes a state file of the current or an older schema, and returns the file's own version.
 func readState(data []byte) (s state, version int, err error) {
+	s, version, _, _, err = readStateDetailed(data)
+	return s, version, err
+}
+
+func readStateDetailed(data []byte) (s state, version int, migratedHTML map[string]string, prunedPelicans []pelicanRecord, err error) {
 	var file map[string]json.RawMessage
 	if err := json.Unmarshal(data, &file); err != nil {
-		return s, 0, err
+		return s, 0, nil, nil, err
 	}
 	if file == nil {
-		return s, 0, errors.New("测试记录格式无效")
+		return s, 0, nil, nil, errors.New("测试记录格式无效")
 	}
 	if raw, ok := file["schema_version"]; ok {
 		if err := json.Unmarshal(raw, &version); err != nil || version < 0 {
-			return s, 0, fmt.Errorf("测试记录版本无效：%s", raw)
+			return s, 0, nil, nil, fmt.Errorf("测试记录版本无效：%s", raw)
 		}
 	}
 	if version > stateSchemaVersion {
-		return s, version, fmt.Errorf("测试记录来自更新版本的插件（schema %d）", version)
+		return s, version, nil, nil, fmt.Errorf("测试记录来自更新版本的插件（schema %d）", version)
 	}
 	for v := version; v < stateSchemaVersion; v++ {
 		if err := stateMigrations[v](file); err != nil {
-			return s, version, fmt.Errorf("测试记录从 schema %d 迁移失败：%w", v, err)
+			return s, version, nil, nil, fmt.Errorf("测试记录从 schema %d 迁移失败：%w", v, err)
 		}
 	}
 	if data, err = json.Marshal(file); err == nil {
 		err = json.Unmarshal(data, &s)
 	}
+	if err != nil {
+		return s, version, nil, nil, err
+	}
 	s.SchemaVersion = stateSchemaVersion
-	s.Candies, s.Fingerprints, s.Pelicans = recent(s.Candies), recent(s.Fingerprints), recent(s.Pelicans)
+	s.Candies, _ = recent(s.Candies)
+	s.Fingerprints, _ = recent(s.Fingerprints)
+	s.Pelicans, prunedPelicans = recent(s.Pelicans)
 	// Records through v0.4.8 used the 1017 alias and did not store the comparison.
-	for _, history := range s.Fingerprints {
-		for i := range history {
-			history[i].compareModel("deepseek-v4.1-flash-1017")
+	for _, h := range s.Fingerprints {
+		for i := range h {
+			h[i].compareModel("deepseek-v4.1-flash-1017")
 		}
 	}
-	s.SIWC = recent(s.SIWC)
-	return s, version, err
+	s.SIWC, _ = recent(s.SIWC)
+	if s.Schedule.Tiers == nil {
+		s.Schedule.Tiers = map[string]tierState{}
+	}
+	if s.Schedule.Settings.Locked == nil {
+		s.Schedule.Settings.Locked = []string{}
+	}
+	s.Schedule.Rounds = pruneRounds(s.Schedule.Rounds, nowFunc())
+	migratedHTML = map[string]string{}
+	for credID, list := range s.Pelicans {
+		for i := range list {
+			if list[i].HTML != "" {
+				migratedHTML[list[i].ID] = list[i].HTML
+				list[i].HTML = ""
+			}
+		}
+		s.Pelicans[credID] = list
+	}
+	return s, version, migratedHTML, prunedPelicans, nil
+}
+
+// addScheduleState initializes the v4 schedule section with defaults.
+func addScheduleState(file map[string]json.RawMessage) error {
+	raw, err := json.Marshal(defaultScheduleState())
+	if err != nil {
+		return err
+	}
+	file["schedule"] = raw
+	return nil
 }
 
 // migrateUnversionedState upgrades the files of plugin 0.4.0 and earlier. Candy results move from

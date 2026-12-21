@@ -14,7 +14,19 @@ import (
 const (
 	credentialSourceFile     = "auth_files"
 	credentialSourceProvider = "ai_providers"
+	codexMetaCacheTTL        = 60 * time.Second
 )
+
+type cachedCodexMeta struct {
+	authIndex string
+	planType  string
+	siwcBound bool
+	useSIWC   bool
+	fetchedAt time.Time
+}
+
+// codexMetaCache caches enrichCodexCredential results per credential ID, guarded by mu.
+var codexMetaCache = map[string]cachedCodexMeta{}
 
 type credential struct {
 	ID           string `json:"id"`
@@ -107,7 +119,7 @@ func credentials() ([]credential, error) {
 	if list.Files == nil {
 		return nil, fmt.Errorf("CPA 返回的凭证列表无效")
 	}
-	byID, now := make(map[string]credential, len(list.Files)), time.Now()
+	byID, now := make(map[string]credential, len(list.Files)), nowFunc()
 	for _, file := range list.Files {
 		provider := strings.ToLower(strings.TrimSpace(file.Provider))
 		if provider == "" {
@@ -255,6 +267,58 @@ func enrichCodexCredential(auth credential) credential {
 		auth.PlanType = metadata.planType()
 	}
 	return auth
+}
+
+func applyCachedCodexMeta(auth credential, entry cachedCodexMeta) credential {
+	auth.SIWCBound = entry.siwcBound
+	auth.UseSIWC = entry.useSIWC
+	if auth.PlanType == "" {
+		auth.PlanType = entry.planType
+	}
+	return auth
+}
+
+func enrichCodexCredentialCached(auth credential) credential {
+	auth.PlanType = strings.TrimSpace(auth.PlanType)
+	now := nowFunc()
+	mu.Lock()
+	entry, hasCached := codexMetaCache[auth.ID]
+	mu.Unlock()
+	if hasCached && entry.authIndex == auth.AuthIndex && now.Sub(entry.fetchedAt) < codexMetaCacheTTL {
+		return applyCachedCodexMeta(auth, entry)
+	}
+	metadata, err := readCodexMetadata(auth)
+	if err != nil {
+		if hasCached {
+			return applyCachedCodexMeta(auth, entry)
+		}
+		return auth
+	}
+	bound, enabled := metadata.siwcState()
+	plan := metadata.planType()
+	next := cachedCodexMeta{
+		authIndex: auth.AuthIndex,
+		planType:  plan,
+		siwcBound: bound,
+		useSIWC:   enabled,
+		fetchedAt: now,
+	}
+	mu.Lock()
+	codexMetaCache[auth.ID] = next
+	mu.Unlock()
+	return applyCachedCodexMeta(auth, next)
+}
+
+func pruneCodexMetaCacheLocked(auths []credential) {
+	present := make(map[string]struct{}, len(auths))
+	for _, auth := range auths {
+		present[auth.ID] = struct{}{}
+	}
+	for id := range codexMetaCache {
+		if _, ok := present[id]; !ok {
+			delete(codexMetaCache, id)
+		}
+	}
 }
 
 func (m codexMetadata) planType() string {

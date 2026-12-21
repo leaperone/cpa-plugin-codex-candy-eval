@@ -9,20 +9,23 @@ const pelicanKind = (r) => (PELICAN_STATUS[r.status] || PELICAN_STATUS.failed)[0
 const pelicanVerdict = (r) => statusPill(pelicanKind(r), (PELICAN_STATUS[r.status] || PELICAN_STATUS.failed)[1]);
 const pelicanVariantMeta = (r) => metric("layers", "版本", pelicanVariant(r.variant)?.label || r.variant);
 
+const PELICAN_HISTORY_PREVIEWS = 6;
 // Lists carry summaries, so each page loads once per record: undefined while loading, an Error when it failed.
 const pelicanPages = new Map();
 const pelicanKey = (credentialID, recordID) => JSON.stringify([credentialID, recordID]);
 function pelicanPage(credentialID, recordID) {
   const key = pelicanKey(credentialID, recordID);
   if (!pelicanPages.has(key)) {
+    if ($("pelican-panel").hidden && $("schedule-panel").hidden) return undefined;
     pelicanPages.set(key, undefined);
     const settle = (page) => {
       if (!pelicanPages.has(key)) return;
       pelicanPages.set(key, page);
       renderPelican();
+      if (!$("schedule-panel").hidden) renderSchedule();
     };
     api(`${BASE}/pelican/record?${new URLSearchParams({ credential_id: credentialID, id: recordID })}`)
-      .then((r) => settle(r.html), (err) => err instanceof AuthError ? showLogin(err.message) : settle(err));
+      .then((r) => settle(r.error ? new Error(r.error) : (r.html ?? new Error("画面文件缺失"))), (err) => err instanceof AuthError ? showLogin(err.message) : settle(err));
   }
   return pelicanPages.get(key);
 }
@@ -50,8 +53,14 @@ function pelicanPreview(credentialID, r) {
     <button class="preview-open" type="button" data-pelican-detail="${esc(r.id)}" data-pelican-credential="${esc(credentialID)}" aria-label="${esc(`放大查看 ${fmtTime(r.time)} 的画面`)}"></button></div>`;
 }
 
-function pelicanHistory(a, r) {
-  return historyCard(r, r.error ? `${pelicanVerdict(r)}<span class="${r.status === "skipped" ? "meta" : "detail-warning"}">${esc(r.error)}</span>` : pelicanPreview(a.id, r), pelicanVariantMeta(r));
+function pelicanHistory(a, r, preview = true) {
+  if (r.error) {
+    return historyCard(r, `${pelicanVerdict(r)}<span class="${r.status === "skipped" ? "meta" : "detail-warning"}">${esc(r.error)}</span>`, pelicanVariantMeta(r));
+  }
+  if (!preview) {
+    return historyCard(r, `<div class="pelican-history-row">${pelicanVerdict(r)}</div><button class="btn ghost" type="button" data-pelican-detail="${esc(r.id)}" data-pelican-credential="${esc(a.id)}">${icon("eye")}查看</button>`, pelicanVariantMeta(r));
+  }
+  return historyCard(r, pelicanPreview(a.id, r), pelicanVariantMeta(r));
 }
 
 function renderPelicanRow(a) {
@@ -62,13 +71,14 @@ function renderPelicanRow(a) {
   return credentialRow({
     test: "pelican", credential: a, selected: pelicanSelected.has(a.id), open: pelicanExpanded.has(a.id), selectable: runnable("pelican", a), button,
     result: latestResult(last, pelicanVerdict), tested: !!last, meta: last ? pelicanPreview(a.id, last) : `<span class="none">—</span>`,
-    history: () => [...records].reverse().map((r) => pelicanHistory(a, r)).join(""),
+    history: () => [...records].reverse().map((r, i) => pelicanHistory(a, r, i < PELICAN_HISTORY_PREVIEWS)).join(""),
   });
 }
 
 function renderPelican() {
   renderSelection("pelican", pelicanSelected, "测试");
   $("pelican-clear").disabled = pending || !credentials.some((a) => a.pelicans.length);
+  if ($("pelican-panel").hidden) return;
   renderList("pelican", renderPelicanRow);
 }
 
@@ -78,13 +88,16 @@ function runPelican(body) {
 }
 
 function showPelicanDetail(r) {
-  $("pelican-detail-body").innerHTML = `<div class="result-dialog-meta record-meta">${recordMeta(r, pelicanVariantMeta(r))}</div>
-    <div class="preview pelican-stage">${pelicanFrame(r.html)}</div>`;
-  fitPelicanStage();
+  const missing = r.error || !r.html;
+  const content = missing
+    ? `<div class="empty">${esc(r.error || "画面文件缺失")}</div>`
+    : `<div class="preview pelican-stage">${pelicanFrame(r.html)}</div>`;
+  $("pelican-detail-body").innerHTML = `<div class="result-dialog-meta record-meta">${recordMeta(r, pelicanVariantMeta(r))}</div>${content}`;
+  if (!missing) fitPelicanStage();
 }
 function fitPelicanStage() {
   const stage = $("pelican-detail-body").querySelector(".pelican-stage");
-  stage?.style.setProperty("--preview-scale", stage.clientWidth / 800);
+  stage?.style?.setProperty("--preview-scale", stage.clientWidth / 800);
 }
 
 function initializePelican() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 )
 
@@ -68,7 +69,7 @@ func TestCandyRunScope(t *testing.T) {
 	if string(response.Body) != `{"started":2,"skipped":1,"unchecked":1}` {
 		t.Fatalf("run: %s", response.Body)
 	}
-	tasks.Wait()
+	waitActiveRuns()
 	if len(records.Candies["skip"]) != 1 || records.Candies["skip"][0].Status != "skipped" || records.Candies["skip"][0].DurationMS != 0 {
 		t.Fatal("skip was executed or not recorded")
 	}
@@ -79,5 +80,87 @@ func TestCandyRunScope(t *testing.T) {
 	loadState()
 	if records.Candies["skip"][0].Status != "skipped" || records.Candies["config"][0].Status != "correct" {
 		t.Fatal("new credential history was not restored")
+	}
+}
+
+func TestRunInputValidation(t *testing.T) {
+	setupTest(t)
+	hostCall = func(string, any) (json.RawMessage, error) {
+		t.Fatal("invalid request must not reach host")
+		return nil, nil
+	}
+
+	// Invalid efforts rejected on candy and pelican.
+	for _, effort := range []string{"extreme", "HIGH", "low\nfoo", "super"} {
+		body, _ := json.Marshal(map[string]any{"model": "m", "effort": effort, "variant": "original", "all": true})
+		if r := candyRunResponse(body); r.StatusCode != http.StatusBadRequest {
+			t.Errorf("candy accepted invalid effort %q: %d %s", effort, r.StatusCode, r.Body)
+		}
+		if r := pelicanRunResponse(body); r.StatusCode != http.StatusBadRequest {
+			t.Errorf("pelican accepted invalid effort %q: %d %s", effort, r.StatusCode, r.Body)
+		}
+	}
+
+	// credential_ids > 500 rejected on every run route and /cancel.
+	tooManyIDs := make([]string, maxCredentialIDs+1)
+	for i := range tooManyIDs {
+		tooManyIDs[i] = fmt.Sprintf("id-%d", i)
+	}
+	bodyIDs, _ := json.Marshal(map[string]any{"model": "m", "effort": "low", "variant": "original", "credential_ids": tooManyIDs})
+	for name, fn := range map[string]func([]byte) managementResponse{
+		"candy":       candyRunResponse,
+		"fingerprint": fingerprintRunResponse,
+		"pelican":     pelicanRunResponse,
+		"siwc":        siwcRunResponse,
+		"cancel":      cancelResponse,
+	} {
+		if r := fn(bodyIDs); r.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s accepted %d credential_ids: %d %s", name, len(tooManyIDs), r.StatusCode, r.Body)
+		}
+	}
+
+	// model_catalog > 500 keys rejected.
+	tooManyKeys := make(map[string][]string, maxModelCatalogKeys+1)
+	for i := range maxModelCatalogKeys + 1 {
+		tooManyKeys[fmt.Sprintf("k-%d", i)] = []string{"m"}
+	}
+	bodyKeys, _ := json.Marshal(map[string]any{"model": "m", "effort": "low", "variant": "original", "all": true, "model_catalog": tooManyKeys})
+	for name, fn := range map[string]func([]byte) managementResponse{
+		"candy":       candyRunResponse,
+		"fingerprint": fingerprintRunResponse,
+		"pelican":     pelicanRunResponse,
+		"siwc":        siwcRunResponse,
+	} {
+		if r := fn(bodyKeys); r.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s accepted %d model_catalog keys: %d %s", name, len(tooManyKeys), r.StatusCode, r.Body)
+		}
+	}
+
+	// model_catalog with > 200 models per key rejected.
+	tooManyModels := make([]string, maxModelsPerCatalog+1)
+	for i := range tooManyModels {
+		tooManyModels[i] = fmt.Sprintf("model-%d", i)
+	}
+	bodyModels, _ := json.Marshal(map[string]any{"model": "m", "effort": "low", "variant": "original", "all": true, "model_catalog": map[string][]string{"a": tooManyModels}})
+	for name, fn := range map[string]func([]byte) managementResponse{
+		"candy":       candyRunResponse,
+		"fingerprint": fingerprintRunResponse,
+		"pelican":     pelicanRunResponse,
+		"siwc":        siwcRunResponse,
+	} {
+		if r := fn(bodyModels); r.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s accepted %d models per key: %d %s", name, len(tooManyModels), r.StatusCode, r.Body)
+		}
+	}
+
+	// Allowed efforts (including "ultra") and duplicate credential_ids are accepted and deduplicated.
+	ids, msg := normalizeCredentialIDs([]string{"a", "b", "a", "c", "b"})
+	if msg != "" || len(ids) != 3 || ids[0] != "a" || ids[1] != "b" || ids[2] != "c" {
+		t.Fatalf("dedup failed: ids=%v msg=%q", ids, msg)
+	}
+	for _, effort := range append([]string{""}, allowedEfforts...) {
+		if !validEffort(effort, true) {
+			t.Errorf("validEffort(%q, true) = false", effort)
+		}
 	}
 }

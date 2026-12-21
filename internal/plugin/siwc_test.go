@@ -128,7 +128,7 @@ func TestSIWCSelection(t *testing.T) {
 	if r := siwcRunResponse([]byte(`{"all":true,"model":"model"}`)); r.StatusCode != 200 {
 		t.Fatalf("run=%s", r.Body)
 	}
-	tasks.Wait()
+	waitActiveRuns()
 	if len(records.SIWC["bound"]) != 1 || len(records.SIWC["other"]) != 0 {
 		t.Fatal("selection was not restricted to bound Codex credentials")
 	}

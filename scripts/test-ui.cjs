@@ -44,7 +44,7 @@ const context = vm.createContext({
     setItem(key, value) { if (storageBlocked) throw new Error('Storage unavailable'); storageWrites++; browserStorage.set(key, value); },
   },
 });
-let source = ['vendor/markdown-it.min.js', 'vendor/markdown-it-cjk-friendly.min.js', 'vendor/texmath.js', 'vendor/temml.min.js', 'storage.js', 'host.js', 'providers.js', 'credentials.js', 'catalog.js', 'components.js', 'candy.js', 'siwc.js', 'fingerprint.js', 'pelican.js', 'app.js']
+let source = ['vendor/markdown-it.min.js', 'vendor/markdown-it-cjk-friendly.min.js', 'vendor/texmath.js', 'vendor/temml.min.js', 'storage.js', 'host.js', 'providers.js', 'credentials.js', 'catalog.js', 'components.js', 'candy.js', 'siwc.js', 'fingerprint.js', 'pelican.js', 'schedule.js', 'app.js']
   .map(file => webFile(file).split('// Events and initialization.')[0]).join('\n');
 source = source.replace('/*PELICAN_VARIANTS*/[]', JSON.stringify([{id:'original',label:'原版',prompt:'p'},{id:'all-in-one',label:'多合一版',prompt:'q'}]));
 vm.runInContext(source, context);
@@ -530,6 +530,39 @@ const stableID = (kind, parts) => kind + ':' + crypto.createHash('sha256').updat
   run(`setNotice('flash', 'Started', 'info')`);
   assert.equal(element('flash').role, 'status');
 
+  // Sticky storage-error banner never auto-dismisses and hides only when cleared.
+  noticeTimers.clear();
+  run(`setNotice('storage-error', '测试记录保存失败：disk full', 'error', { sticky: true })`);
+  assert.equal(element('storage-error').hidden, false);
+  assert.equal(noticeTimers.size, 0, 'sticky storage error must not schedule an auto-dismiss timer');
+  run(`setNotice('storage-error', '', 'error', { sticky: true })`);
+  assert.equal(element('storage-error').hidden, true);
+
+  // D8.9: Pelican pages are not fetched while hidden; expanded history caps iframe previews at newest 6.
+  const pelicanRecords = Array.from({ length: 8 }, (_, i) => ({
+    id: `p-${i + 1}`, time: `2026-12-21T0${i}:00:00Z`, model: 'm', effort: 'low', variant: 'original', status: 'completed',
+  }));
+  const pelicanCred = { id: 'pel-cred', name: 'Pelican', source: 'auth_files', provider: 'codex', siwc: [], candies: [], fingerprints: [], pelicans: pelicanRecords };
+  run(`pelicanPages.clear(); pelicanExpanded.clear(); pelicanExpanded.add('pel-cred'); credentials = [${JSON.stringify(pelicanCred)}]; var pelicanFetches = [];
+    api = async (path) => { pelicanFetches.push(path); const id = new URL('https://cpa.test' + path).searchParams.get('id'); return { id, status: 'completed', html: '<svg>' + id + '</svg>' }; }`);
+  run(`switchTab('candy'); renderPelican()`);
+  assert.deepEqual(plain(run(`pelicanFetches`)), [], 'pelican pages must not be fetched while pelican tab is hidden');
+  run(`switchTab('pelican')`);
+  await new Promise(setImmediate);
+  const fetchedIDs = plain(run(`pelicanFetches`)).map((p) => new URL('https://cpa.test' + p).searchParams.get('id'));
+  assert.deepEqual(fetchedIDs.sort(), ['p-3', 'p-4', 'p-5', 'p-6', 'p-7', 'p-8'], 'expanded pelican history must fetch only the newest 6 records');
+  const pelicanRowHTML = run(`renderPelicanRow(credentials[0])`);
+  // 1 preview in main row + 6 previews in expanded history = 7 iframes; older 2 (p-1, p-2) are text rows with 「查看」 button.
+  assert.equal((pelicanRowHTML.match(/<iframe\b/g) || []).length, 7, 'only newest 6 history cards plus row preview should render iframes');
+  assert(pelicanRowHTML.includes('data-pelican-detail="p-2" data-pelican-credential="pel-cred">') && pelicanRowHTML.includes('查看</button>'));
+  assert(pelicanRowHTML.includes('data-pelican-detail="p-1" data-pelican-credential="pel-cred">'));
+  run(`pelicanPages.clear(); api = async () => ({ id: 'p-missing', status: 'completed', error: '画面文件缺失' }); pelicanPage('pel-cred', 'p-missing')`);
+  await new Promise(setImmediate);
+  assert(run(`pelicanPages.get(pelicanKey('pel-cred', 'p-missing')) instanceof Error`), 'missing pelican file response must settle as an error');
+  run(`showPelicanDetail({ id: 'p-missing', time: '2026-12-21T00:00:00Z', model: 'm', variant: 'original', status: 'completed', error: '画面文件缺失' })`);
+  assert(element('pelican-detail-body').innerHTML.includes('画面文件缺失') && !element('pelican-detail-body').innerHTML.includes('<iframe'));
+  run(`switchTab('candy'); pelicanExpanded.clear(); pelicanPages.clear()`);
+
   const validState = {credentials:[{id:'valid-state',name:'Test',source:'auth_files',provider:'codex',siwc:[],candies:[],fingerprints:[],pelicans:[]}],storage_error:''};
   run(`resetCatalogCache(); let finishModels, finishSync, modelsStarted, syncStarted;
     const modelsWaiting = new Promise(resolve => {modelsStarted=resolve});
@@ -616,5 +649,170 @@ const stableID = (kind, parts) => kind + ':' + crypto.createHash('sha256').updat
   assert.equal(element('login-error').textContent, 'Expired');
   assert.equal(element('login-form').hidden, false, 'an expired management key returns to manual login');
   assert(!element('fingerprint-rows').innerHTML.includes('data-fingerprint-run'));
-  console.log('UI checks passed: identities, filters, plans, enable switches, catalog recovery, fingerprint detection results and controls, refresh, panel authentication and themes, login reset, notices, metrics.');
+
+  // D7 + R1/R2/R5/R6: Schedule tab settings, missing-key warning, tier badges, round counts & labels, escaping, cache rules, lock serialization, and visibility-gated polling.
+  const round1Detail = {
+    id: 'round-1', trigger: 'schedule', slot: '2026-12-21 18:00', status: 'completed',
+    started: '2026-12-21T10:00:00Z', finished: '2026-12-21T10:04:00Z', model: 'gpt-6.3-astra', effort: 'low',
+    credentials: [
+      { id: 'cred-ok', name: '<img src=x onerror=alert(1)>', checks: ['ok'], tier_before: 'healthy', tier_after: 'healthy', priority_before: 30, priority_after: 30, applied: false },
+      { id: 'cred-locked', name: 'deg.json', checks: ['bad', 'bad', 'bad'], tier_before: 'healthy', tier_after: 'degraded', priority_before: 30, priority_after: 1, applied: true },
+      { id: 'cred-unk', name: 'unk.json', checks: ['unknown'], tier_before: 'unknown', tier_after: 'unknown', priority_before: 20, priority_after: 10, applied: false, error: 'HTTP 500 <err>' },
+      { id: 'cred-skip', name: 'skip.json', skipped: '不可用（冷却或额度耗尽）', tier_before: 'unknown', tier_after: 'unknown', priority_before: 20, priority_after: 20, applied: false },
+    ],
+  };
+  const sampleSchedule = {
+    settings: {
+      enabled: true,
+      times: ['10:00', '18:00'],
+      model: 'gpt-6.3-astra',
+      effort: 'low',
+      tests: ['candy', 'fingerprint', 'pelican'],
+      pelican_variant: 'original',
+      auto_priority: true,
+      priorities: { healthy: 30, unknown: 20, degraded: 1 },
+      locked: ['cred-locked'],
+    },
+    management_key_set: false,
+    config_error: '插件配置解析失败，请检查 config.yaml 中该插件的配置格式',
+    next_run: '2026-12-22T10:00:00+08:00',
+    running_round: null,
+    tiers: [
+      { id: 'cred-ok', name: 'ok.json', email: '<b>ok@example.com</b>', tier: 'healthy', since: '2026-12-21T10:04:00Z', priority: 30, locked: false },
+      { id: 'cred-unk', name: 'unk.json', email: '', tier: 'unknown', priority: 20, locked: false },
+      { id: 'cred-locked', name: '<script>deg</script>', email: '', tier: 'degraded', since: '2026-12-21T10:05:00Z', priority: 1, locked: true },
+    ],
+    // Real GET /schedule shape: no credentials inside rounds[], carries counts instead.
+    rounds: [
+      {
+        id: 'round-1', trigger: 'schedule', slot: '2026-12-21 18:00', status: 'completed',
+        started: '2026-12-21T10:00:00Z', finished: '2026-12-21T10:04:00Z', model: 'gpt-6.3-astra', effort: 'low',
+        counts: { credentials: 4, healthy: 1, unknown: 1, degraded: 1, adjusted: 1 },
+      },
+      {
+        id: 'round-2', trigger: 'manual', status: 'cancelled',
+        started: '2026-12-21T09:00:00Z', model: 'gpt-6.3-astra', effort: 'low',
+        counts: { credentials: 2, healthy: 0, unknown: 0, degraded: 0, adjusted: 0 },
+      },
+      {
+        id: 'round-3', trigger: 'schedule', slot: '2026-12-21 10:00', status: 'missed',
+        started: '2026-12-21T02:00:00Z', model: 'gpt-6.3-astra', effort: 'low',
+        counts: { credentials: 0, healthy: 0, unknown: 0, degraded: 0, adjusted: 0 },
+      },
+    ],
+  };
+  assert.equal(run(`TEST_LABELS.schedule`), '定时巡检', 'R5: TEST_LABELS includes schedule');
+  run(`credentials = [{ id: 'cred-ok', name: 'ok.json', source: 'auth_files', provider: 'codex', candies: [{ id: 'c1', status: 'correct' }], fingerprints: [{ id: 'f1', model_match: true }], pelicans: [{ id: 'p1', time: '2026-12-21T10:00:00Z', status: 'completed' }], siwc: [] }];
+    api = async (path) => {
+      if (path.includes('/schedule/round')) return ${JSON.stringify(round1Detail)};
+      return { id: 'p1', status: 'completed', html: '<svg>ok</svg>' };
+    };
+    pelicanPages.clear();
+    resetScheduleState();
+    switchTab('schedule');
+    applySchedulePayload(${JSON.stringify(sampleSchedule)}, { forceForm: true })`);
+  assert.equal(element('schedule-enabled').checked, true);
+  assert.equal(element('schedule-times').value, '10:00, 18:00');
+  assert.equal(element('schedule-model').value, 'gpt-6.3-astra');
+  assert.equal(element('schedule-effort').value, 'low');
+  assert.equal(element('schedule-test-candy').checked, true);
+  assert.equal(element('schedule-test-fingerprint').checked, true);
+  assert.equal(element('schedule-test-pelican').checked, true);
+  assert.equal(element('schedule-pelican-variant').value, 'original');
+  assert.equal(element('schedule-auto-priority').checked, true);
+  assert.equal(element('schedule-prio-healthy').value, 30);
+  assert.equal(element('schedule-prio-unknown').value, 20);
+  assert.equal(element('schedule-prio-degraded').value, 1);
+  assert.equal(element('schedule-missing-key').hidden, false, 'missing-key warning must show when management_key_set is false');
+  assert.equal(element('schedule-config-error').hidden, false);
+  assert.equal(element('schedule-config-error').textContent, '插件配置解析失败：插件配置解析失败，请检查 config.yaml 中该插件的配置格式');
+  assert.equal(element('schedule-run-now').disabled, false);
+  assert.equal(element('schedule-run-now').textContent, '立即巡检');
+
+  const tiersHTML = element('schedule-tiers').innerHTML;
+  assert(tiersHTML.includes('verdict ok') && tiersHTML.includes('健康'), 'healthy tier badge');
+  assert(tiersHTML.includes('verdict warn') && tiersHTML.includes('未判定'), 'unknown tier badge');
+  assert(tiersHTML.includes('verdict bad') && tiersHTML.includes('降智'), 'degraded tier badge');
+  assert(tiersHTML.includes('糖果 ✓') && tiersHTML.includes('指纹 ✓') && tiersHTML.includes('data-pelican-detail="p1"'), 'latest inspection indicators and pelican thumbnail');
+  assert(tiersHTML.includes('&lt;b&gt;ok@example.com&lt;/b&gt;') && !tiersHTML.includes('<b>ok@example.com</b>'), 'credential email must be escaped');
+  assert(tiersHTML.includes('&lt;script&gt;deg&lt;/script&gt;') && !tiersHTML.includes('<script>deg</script>'), 'credential name must be escaped');
+
+  // R1: Collapsed round row renders summary counts from counts without needing credentials.
+  const collapsedRoundsHTML = element('schedule-rounds').innerHTML;
+  assert(collapsedRoundsHTML.includes('12-21 18:00') && collapsedRoundsHTML.includes('定时'), 'schedule trigger label');
+  assert(collapsedRoundsHTML.includes('4 个凭证 · 健康 1 · 未判定 1 · 降智 1 · 调整 1 个'), 'collapsed round must show summary counts');
+  assert(collapsedRoundsHTML.includes('手动') && collapsedRoundsHTML.includes('已取消'), 'manual trigger and cancelled status labels');
+  assert(collapsedRoundsHTML.includes('12-21 10:00') && collapsedRoundsHTML.includes('错过（CPA 未运行）'), 'missed round label');
+
+  // Expanding round-1 fetches GET /schedule/round and renders escaped per-credential details.
+  await run(`toggleScheduleRound('round-1')`);
+  const roundsHTML = element('schedule-rounds').innerHTML;
+  assert(roundsHTML.includes('检查 正常') && roundsHTML.includes('检查 异常/异常/异常') && roundsHTML.includes('检查 无法判定'), 'check verdict labels');
+  assert(roundsHTML.includes('已调整') && roundsHTML.includes('失败：HTTP 500 &lt;err&gt;') && roundsHTML.includes('跳过：不可用（冷却或额度耗尽）'), 'priority and skip labels');
+  assert(roundsHTML.includes('&lt;img src=x onerror=alert(1)&gt;') && !roundsHTML.includes('<img src=x'), 'expanded round credential name must be escaped');
+
+  // R2: Never cache running_round; refetch when expanded round transitions status; never cache fetch errors.
+  run(`var roundFetches = []; api = async (path) => { roundFetches.push(path); return { id: 'run-live', trigger: 'manual', status: 'completed', started: '2026-12-21T11:00:00Z', model: 'gpt-6.3-astra', effort: 'low', credentials: [{ id: 'cred-ok', name: 'final.json', checks: ['ok'], tier_before: 'healthy', tier_after: 'healthy', priority_before: 30, priority_after: 30, applied: true }] }; }`);
+  run(`applySchedulePayload(${JSON.stringify({ ...sampleSchedule, management_key_set: true, config_error: '', running_round: { id: 'run-live', trigger: 'manual', status: 'running', started: '2026-12-21T11:00:00Z', model: 'gpt-6.3-astra', effort: 'low', credentials: [] } })}, { forceForm: true })`);
+  assert.equal(element('schedule-missing-key').hidden, true);
+  assert.equal(element('schedule-run-now').disabled, true);
+  assert.equal(element('schedule-run-now').textContent, '巡检进行中…');
+  assert(element('schedule-rounds').innerHTML.includes('进行中'));
+  assert.equal(run(`scheduleRoundDetails.has('run-live')`), false, 'R2: running round must never be cached');
+  await run(`toggleScheduleRound('run-live')`);
+  // When run-live completes and moves into rounds[], keeping it expanded automatically fetches final detail.
+  run(`applySchedulePayload(${JSON.stringify({ ...sampleSchedule, management_key_set: true, config_error: '', running_round: null, rounds: [{ id: 'run-live', trigger: 'manual', status: 'completed', started: '2026-12-21T11:00:00Z', model: 'gpt-6.3-astra', effort: 'low', counts: { credentials: 1, healthy: 1, unknown: 0, degraded: 0, adjusted: 1 } }, ...sampleSchedule.rounds] })}, { forceForm: false })`);
+  await new Promise(setImmediate);
+  assert.equal(run(`roundFetches.length`), 1, 'R2: expanded running round must refetch once completed');
+  assert(element('schedule-rounds').innerHTML.includes('final.json'), 'R2: refetched completed detail must render');
+  // Status mismatch between cached detail and latest summary triggers refetch.
+  run(`roundFetches = []; applySchedulePayload(${JSON.stringify({ ...sampleSchedule, management_key_set: true, config_error: '', running_round: null, rounds: [{ id: 'run-live', trigger: 'manual', status: 'cancelled', started: '2026-12-21T11:00:00Z', model: 'gpt-6.3-astra', effort: 'low', counts: { credentials: 1, healthy: 0, unknown: 0, degraded: 0, adjusted: 0 } }] })}, { forceForm: false })`);
+  await new Promise(setImmediate);
+  assert.equal(run(`roundFetches.length`), 1, 'R2: status change on expanded cached round must refetch');
+  // Fetch errors are not cached; collapsing and re-expanding retries.
+  run(`scheduleExpanded.clear(); scheduleRoundDetails.clear(); var errAttempts = 0;
+    api = async () => { errAttempts++; if (errAttempts === 1) throw new Error('temporary'); return ${JSON.stringify(round1Detail)}; };
+    applySchedulePayload(${JSON.stringify(sampleSchedule)}, { forceForm: false })`);
+  await run(`toggleScheduleRound('round-1')`);
+  assert.equal(run(`scheduleRoundDetails.has('round-1')`), false, 'R2: fetch errors must not be cached');
+  assert(element('schedule-rounds').innerHTML.includes('temporary'));
+  await run(`toggleScheduleRound('round-1')`); // collapse
+  await run(`toggleScheduleRound('round-1')`); // re-expand -> retries
+  assert.equal(run(`errAttempts`), 2, 'R2: re-expanding after error must retry');
+  assert.equal(run(`scheduleRoundDetails.has('round-1')`), true);
+
+  // R6: While any lock PUT is in flight, ALL lock switches are disabled and concurrent toggles are ignored; next PUT uses latest server payload.
+  run(`var lockPuts = [], finishLockPut;
+    api = (path, opts) => { lockPuts.push({ path, method: opts.method, body: opts.body }); return new Promise((resolve) => { finishLockPut = () => resolve({ ...scheduleData, settings: opts.body, tiers: scheduleData.tiers.map((t) => ({ ...t, locked: opts.body.locked.includes(t.id) })) }); }); }`);
+  const lock1 = run(`toggleScheduleLock('cred-ok', true)`);
+  const allLockInputs = [...element('schedule-tiers').innerHTML.matchAll(/<input[^>]*data-schedule-lock=[^>]*>/g)].map((m) => m[0]);
+  assert.equal(allLockInputs.length, 3);
+  assert(allLockInputs.every((tag) => /\sdisabled(?=[ >])/.test(tag)), 'R6: all lock switches must be disabled while any lock PUT is in flight');
+  await run(`toggleScheduleLock('cred-unk', true)`);
+  assert.equal(run(`lockPuts.length`), 1, 'R6: concurrent lock toggle on another credential must be ignored while PUT is in flight');
+  run(`finishLockPut()`);
+  await lock1;
+  assert.equal(run(`lockPuts[0].method`), 'PUT');
+  assert.deepEqual(plain(run(`lockPuts[0].body.locked`)), ['cred-locked', 'cred-ok']);
+  assert.equal(element('flash .notice-message').textContent, '已保存');
+  const lock2 = run(`toggleScheduleLock('cred-unk', true)`);
+  run(`finishLockPut()`);
+  await lock2;
+  assert.deepEqual(plain(run(`lockPuts[1].body.locked`)), ['cred-locked', 'cred-ok', 'cred-unk'], 'R6: next lock PUT must build from latest server payload');
+
+  // Polling GET /schedule only happens while the schedule tab is visible.
+  run(`var pollPaths = []; refreshCatalog = async () => {}; api = async (path) => { pollPaths.push(path); if (path.endsWith('/schedule')) return ${JSON.stringify(sampleSchedule)}; return ${JSON.stringify(validState)}; }`);
+  element('app').hidden = false;
+  run(`switchTab('candy')`);
+  await run(`load()`);
+  assert(!plain(run(`pollPaths`)).some((p) => p.endsWith('/schedule')), 'GET /schedule must not be polled while schedule tab is hidden');
+  run(`pollPaths = []; switchTab('schedule')`);
+  await new Promise(setImmediate);
+  run(`pollPaths = []`);
+  await run(`load()`);
+  assert(plain(run(`pollPaths`)).some((p) => p.endsWith('/schedule')), 'GET /schedule must be polled while schedule tab is visible');
+  run(`stopPolling(); switchTab('candy')`);
+  element('app').hidden = true;
+
+  console.log('UI checks passed: identities, filters, plans, enable switches, catalog recovery, fingerprint detection results and controls, refresh, panel authentication and themes, login reset, notices, metrics, schedule.');
 })().catch(err => { console.error(err); process.exitCode = 1; });

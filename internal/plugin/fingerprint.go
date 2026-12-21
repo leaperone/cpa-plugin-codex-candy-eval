@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"cpa-codex-candy-eval/internal/fingerprint"
 )
@@ -54,6 +54,9 @@ func (r *fingerprintRecord) compareModel(flash string) {
 	if r.Attribution == nil || r.ModelMatch != nil {
 		return
 	}
+	if r.Attribution.Decision == "not_model" || strings.TrimSpace(r.Attribution.Prediction) == "" {
+		return
+	}
 	matched := fingerprintModelID(r.Model, flash) == fingerprintModelID(r.Attribution.Prediction, flash)
 	r.ModelMatch = &matched
 }
@@ -90,6 +93,9 @@ func fingerprintRunResponse(body []byte) managementResponse {
 	if req.Concurrency < 1 || req.Concurrency > fingerprint.ChallengeCount {
 		return jsonError(http.StatusBadRequest, fmt.Sprintf("每凭证并发须为 1–%d", fingerprint.ChallengeCount))
 	}
+	if msg := validateRunRequest(&req.runRequest); msg != "" {
+		return jsonError(http.StatusBadRequest, msg)
+	}
 	return startRuns("fingerprint", req.runRequest, fingerprint.ChallengeCount,
 		func(id string) {
 			records.Fingerprints.add(id, fingerprintRecord{record: skippedRecord(req.Model), DetectorRevision: fingerprint.Revision})
@@ -98,20 +104,28 @@ func fingerprintRunResponse(body []byte) managementResponse {
 }
 
 func runFingerprint(ctx context.Context, auth credential, req fingerprintRunRequest, p *progress) {
-	started := time.Now()
-	r := fingerprintRecord{record: newRecord(req.Model, started), DetectorRevision: fingerprint.Revision, Concurrency: req.Concurrency}
-	defer func() {
+	r := evaluateFingerprint(ctx, auth, req.Model, req.Concurrency, func() {
 		mu.Lock()
-		defer mu.Unlock()
-		if ctx.Err() != nil && p.Done < p.Total {
-			r.Status = "cancelled"
-		}
+		p.Done++
+		mu.Unlock()
+	})
+	mu.Lock()
+	records.Fingerprints.add(auth.ID, r)
+	snap, err := snapshotStateLocked()
+	mu.Unlock()
+	if err == nil {
+		_ = persistState(snap)
+	}
+}
+
+func evaluateFingerprint(ctx context.Context, auth credential, model string, concurrency int, onSampleDone func()) (r fingerprintRecord) {
+	started := nowFunc()
+	r = fingerprintRecord{record: newRecord(model, started), DetectorRevision: fingerprint.Revision, Concurrency: concurrency}
+	defer func() {
 		if recovered := recover(); recovered != nil {
 			r.Status, r.Error = "failed", fmt.Sprint(recovered)
 		}
-		r.DurationMS = time.Since(started).Milliseconds()
-		records.Fingerprints.add(auth.ID, r)
-		_ = saveStateLocked()
+		r.DurationMS = max(0, nowFunc().Sub(started).Milliseconds())
 	}()
 	challenges := fingerprint.Challenges()
 	jobs := make(chan int, len(challenges))
@@ -120,8 +134,9 @@ func runFingerprint(ctx context.Context, auth credential, req fingerprintRunRequ
 	}
 	close(jobs)
 	var collected [fingerprint.ChallengeCount]collectedFingerprint
+	var finishedCount atomic.Int32
 	var workers sync.WaitGroup
-	for range req.Concurrency {
+	for range concurrency {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -131,13 +146,14 @@ func runFingerprint(ctx context.Context, auth credential, req fingerprintRunRequ
 				case <-ctx.Done():
 					return
 				}
-				result := collectFingerprintSample(ctx, auth, req.Model, challenges[i])
+				result := collectFingerprintSample(ctx, auth, model, challenges[i])
 				<-fingerprintSlots
 				collected[i] = result
 				if result.finished {
-					mu.Lock()
-					p.Done++
-					mu.Unlock()
+					finishedCount.Add(1)
+					if onSampleDone != nil {
+						onSampleDone()
+					}
 				}
 			}
 		}()
@@ -151,6 +167,11 @@ func runFingerprint(ctx context.Context, auth credential, req fingerprintRunRequ
 			replies = append(replies, result.reply)
 			r.usage.add(result.usage)
 		}
+	}
+	if ctx.Err() != nil && int(finishedCount.Load()) < fingerprint.ChallengeCount {
+		r.Status = "cancelled"
+		r.Error = ""
+		return r
 	}
 	var err error
 	r.Attribution, err = fingerprint.Analyze(replies)
@@ -168,6 +189,7 @@ func runFingerprint(ctx context.Context, auth credential, req fingerprintRunRequ
 	default:
 		r.Status = "completed"
 	}
+	return r
 }
 
 type collectedFingerprint struct {

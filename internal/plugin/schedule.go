@@ -578,7 +578,7 @@ func executeScheduleRound(gen *runGeneration, round roundRecord, settings schedu
 		return
 	}
 
-	applyRoundPriorities(gen.ctx, &round, settings)
+	applyRoundPriorities(gen.ctx, &round, settings, auths)
 	finishRound(round, "", false)
 }
 
@@ -890,7 +890,20 @@ func desiredPriority(p tierPriorities, tier string) int {
 	}
 }
 
-func applyRoundPriorities(ctx context.Context, round *roundRecord, settings scheduleSettings) {
+func hasCodexAPIKeyFallback(auths []credential, degradedPriority int) bool {
+	for _, auth := range auths {
+		if auth.Source == credentialSourceProvider &&
+			auth.Provider == "codex" &&
+			!auth.Disabled &&
+			!auth.Unavailable &&
+			auth.Priority > degradedPriority {
+			return true
+		}
+	}
+	return false
+}
+
+func applyRoundPriorities(ctx context.Context, round *roundRecord, settings scheduleSettings, auths []credential) {
 	judged, degraded := 0, 0
 	for _, rc := range round.Credentials {
 		if rc.Skipped != "" {
@@ -901,8 +914,9 @@ func applyRoundPriorities(ctx context.Context, round *roundRecord, settings sche
 			degraded++
 		}
 	}
-	// Step 2: all-degraded guard.
-	if judged > 0 && degraded == judged {
+	// Step 2: all-degraded guard, bypassed when a higher-priority Codex API key fallback is active.
+	allDegraded := judged > 0 && degraded == judged
+	if allDegraded && !hasCodexAPIKeyFallback(auths, settings.Priorities.Degraded) {
 		round.Note = "全部凭证判定为降智，疑似上游整体波动，本轮不调整优先级"
 		return
 	}
@@ -930,6 +944,9 @@ func applyRoundPriorities(ctx context.Context, round *roundRecord, settings sche
 		changes = append(changes, change{idx: i, desired: desired})
 	}
 	if len(changes) == 0 {
+		if allDegraded {
+			round.Note = "全部 OAuth 凭证判定为降智，已保留当前优先级以使用 Codex API Key 备用"
+		}
 		return
 	}
 
@@ -993,6 +1010,9 @@ func applyRoundPriorities(ctx context.Context, round *roundRecord, settings sche
 			round.Note = fmt.Sprintf("管理密钥无效，已停止调整（HTTP %d）", resp.StatusCode)
 			return
 		}
+	}
+	if allDegraded && round.Note == "" {
+		round.Note = "全部 OAuth 凭证判定为降智，已降级以切换至 Codex API Key 备用"
 	}
 }
 

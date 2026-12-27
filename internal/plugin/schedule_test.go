@@ -511,6 +511,186 @@ func TestScheduleRecoveryWaitAndPriorityPolicies(t *testing.T) {
 		}
 	})
 
+	t.Run("all_degraded_with_active_apikey_fallback_demotes_oauth", func(t *testing.T) {
+		setupTest(t)
+		var patchMu sync.Mutex
+		var patches []recordedPatch
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Name     string `json:"name"`
+				Priority int    `json:"priority"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode patch body: %v", err)
+			}
+			patchMu.Lock()
+			patches = append(patches, recordedPatch{Method: r.Method, Path: r.URL.Path, Name: body.Name, Priority: body.Priority})
+			patchMu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
+		records.Schedule.Settings.Tests = []string{"candy"}
+		hostCall = streamHost(func(method string, payload any) (json.RawMessage, error) {
+			switch method {
+			case "host.auth.list":
+				return json.RawMessage(`{"files":[
+					{"id":"a","name":"a.json","provider":"codex","priority":30},
+					{"id":"b","name":"b.json","provider":"codex","priority":30},
+					{"id":"fallback","name":"fallback","provider":"codex","source":"config:codex[1]","account_type":"api_key","priority":10}
+				]}`), nil
+			case "host.model.execute_stream":
+				if payload.(map[string]any)["auth_id"] == "fallback" {
+					t.Errorf("codex api-key fallback must not be probed")
+				}
+				return mockModelResponse("20"), nil
+			}
+			return nil, fmt.Errorf("unexpected %s", method)
+		})
+
+		scheduleRunResponse([]byte(`{}`))
+		waitActiveRuns()
+		round := records.Schedule.Rounds[0]
+		if round.Note != "全部 OAuth 凭证判定为降智，已降级以切换至 Codex API Key 备用" {
+			t.Fatalf("note = %q", round.Note)
+		}
+		if len(round.Credentials) != 2 || len(patches) != 2 {
+			t.Fatalf("creds=%+v patches=%+v", round.Credentials, patches)
+		}
+		patched := map[string]int{}
+		for _, p := range patches {
+			patched[p.Name] = p.Priority
+		}
+		if patched["a"] != 1 || patched["b"] != 1 {
+			t.Fatalf("patched = %+v, want a=1 b=1", patched)
+		}
+		for _, rc := range round.Credentials {
+			if rc.TierAfter != "degraded" || rc.PriorityAfter != 1 || !rc.Applied {
+				t.Fatalf("unexpected rc = %+v", rc)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		fallback string
+	}{
+		{"priority_equal_degraded", `{"id":"fallback","provider":"codex","source":"config:codex[1]","priority":1}`},
+		{"priority_below_degraded", `{"id":"fallback","provider":"codex","source":"config:codex[1]","priority":0}`},
+		{"disabled", `{"id":"fallback","provider":"codex","source":"config:codex[1]","priority":10,"disabled":true}`},
+		{"unavailable", `{"id":"fallback","provider":"codex","source":"config:codex[1]","priority":10,"unavailable":true}`},
+	} {
+		t.Run("all_degraded_guard_blocks_when_fallback_"+tc.name, func(t *testing.T) {
+			setupTest(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("fallback %s must keep all-degraded guard active", tc.name)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			pluginCfg.ManagementKey = "key"
+			pluginCfg.ManagementURL = srv.URL
+			records.Schedule.Settings.Tests = []string{"candy"}
+			filesJSON := fmt.Sprintf(`{"files":[{"id":"a","name":"a.json","provider":"codex","priority":30},{"id":"b","name":"b.json","provider":"codex","priority":30},%s]}`, tc.fallback)
+			hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
+				switch method {
+				case "host.auth.list":
+					return json.RawMessage(filesJSON), nil
+				case "host.model.execute_stream":
+					return mockModelResponse("20"), nil
+				}
+				return nil, fmt.Errorf("unexpected %s", method)
+			})
+
+			scheduleRunResponse([]byte(`{}`))
+			waitActiveRuns()
+			round := records.Schedule.Rounds[0]
+			if round.Note != "全部凭证判定为降智，疑似上游整体波动，本轮不调整优先级" {
+				t.Fatalf("note = %q", round.Note)
+			}
+			for _, rc := range round.Credentials {
+				if rc.Applied || rc.PriorityAfter != 30 {
+					t.Fatalf("unexpected rc = %+v", rc)
+				}
+			}
+		})
+	}
+
+	t.Run("all_degraded_already_demoted_with_active_fallback_retains_priority", func(t *testing.T) {
+		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("already-demoted OAuth accounts must not send PATCH")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
+		records.Schedule.Settings.Tests = []string{"candy"}
+		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
+			switch method {
+			case "host.auth.list":
+				return json.RawMessage(`{"files":[
+					{"id":"a","name":"a.json","provider":"codex","priority":1},
+					{"id":"b","name":"b.json","provider":"codex","priority":1},
+					{"id":"fallback","name":"fallback","provider":"codex","source":"config:codex[1]","priority":10}
+				]}`), nil
+			case "host.model.execute_stream":
+				return mockModelResponse("20"), nil
+			}
+			return nil, fmt.Errorf("unexpected %s", method)
+		})
+
+		scheduleRunResponse([]byte(`{}`))
+		waitActiveRuns()
+		round := records.Schedule.Rounds[0]
+		if round.Note != "全部 OAuth 凭证判定为降智，已保留当前优先级以使用 Codex API Key 备用" {
+			t.Fatalf("note = %q", round.Note)
+		}
+		for _, rc := range round.Credentials {
+			if rc.Applied || rc.PriorityAfter != 1 {
+				t.Fatalf("unexpected rc = %+v", rc)
+			}
+		}
+	})
+
+	t.Run("all_degraded_with_active_fallback_and_auto_priority_off", func(t *testing.T) {
+		setupTest(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("AutoPriority=false must not send PATCH")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		pluginCfg.ManagementKey = "key"
+		pluginCfg.ManagementURL = srv.URL
+		records.Schedule.Settings.Tests = []string{"candy"}
+		records.Schedule.Settings.AutoPriority = false
+		hostCall = streamHost(func(method string, _ any) (json.RawMessage, error) {
+			switch method {
+			case "host.auth.list":
+				return json.RawMessage(`{"files":[
+					{"id":"a","name":"a.json","provider":"codex","priority":30},
+					{"id":"b","name":"b.json","provider":"codex","priority":30},
+					{"id":"fallback","name":"fallback","provider":"codex","source":"config:codex[1]","priority":10}
+				]}`), nil
+			case "host.model.execute_stream":
+				return mockModelResponse("20"), nil
+			}
+			return nil, fmt.Errorf("unexpected %s", method)
+		})
+
+		scheduleRunResponse([]byte(`{}`))
+		waitActiveRuns()
+		round := records.Schedule.Rounds[0]
+		if round.Note != "自动调整已关闭，仅记录" {
+			t.Fatalf("note = %q", round.Note)
+		}
+		for _, rc := range round.Credentials {
+			if rc.PriorityBefore != 30 || rc.PriorityAfter != 1 || rc.Applied {
+				t.Fatalf("unexpected rc = %+v", rc)
+			}
+		}
+	})
+
 	t.Run("auto_priority_off", func(t *testing.T) {
 		setupTest(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

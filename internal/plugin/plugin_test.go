@@ -97,8 +97,8 @@ func TestRegistration(t *testing.T) {
 			t.Errorf("metadata %s is empty", field)
 		}
 	}
-	if version, _ := reg.Result.Metadata["Version"].(string); version != "0.5.2-lp.1" {
-		t.Errorf("metadata Version = %q, want 0.5.2-lp.1", version)
+	if version, _ := reg.Result.Metadata["Version"].(string); version != "0.5.3-lp.1" {
+		t.Errorf("metadata Version = %q, want 0.5.3-lp.1", version)
 	}
 	hostCall = func(string, any) (json.RawMessage, error) { return json.RawMessage(`{"files":[]}`), nil }
 	for path, status := range map[string]int{"/state/": http.StatusOK, "/missing": http.StatusNotFound} {
